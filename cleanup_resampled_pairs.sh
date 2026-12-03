@@ -4,6 +4,11 @@
 # 全部删除（比如筛选完标注要用的具体组合后，把没用到的配对清掉省地方）。
 #
 # 用法:
+#   # 简写（自动从 sites/<SITE>.env 读取 KEEP_PAIRS，不用手敲一长串关键字）:
+#   SITE=yingpeng ./cleanup_resampled_pairs.sh data/multicam_multiimu/2026_12_2_yingpeng
+#   ./cleanup_resampled_pairs.sh data/multicam_multiimu/2026_12_2_yingpeng   # 目录带 _yingpeng 或已设 sites/.current 可省略 SITE=
+#
+#   # 完整写法（手动指定保留关键字）:
 #   ./cleanup_resampled_pairs.sh [-y] <目录> <保留关键字> [<保留关键字> ...]
 #
 #   -y / --yes  跳过确认直接删（给 daily_archive.sh 这类自动化脚本用；
@@ -17,12 +22,15 @@
 #   :mp4 或 :csv。关键字用文件名里的 camX_imuY 片段（子串匹配，不用写全名）。
 #
 # 例子:
+#   # 影棚快捷清理（自动读 sites/影棚.env 的 KEEP_PAIRS）
+#   SITE=yingpeng ./cleanup_resampled_pairs.sh data/multicam_multiimu/2026_12_2_yingpeng
 #   # 保留 cam1_imu1(mp4+csv)、cam2_imu2(mp4+csv)、cam3_imu1(只留mp4)，其余全删
 #   ./cleanup_resampled_pairs.sh data/multicam_multiimu cam1_imu1 cam2_imu2 cam3_imu1:mp4
 #
 # 运行后会先列出打算删除的文件清单，输入 y 确认后才会真正删除。
 
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ASSUME_YES=0
 RESCUE=1
@@ -34,9 +42,10 @@ while true; do
     esac
 done
 
-if [ "$#" -lt 2 ]; then
-    echo "用法: $0 [-y] <目录> <保留关键字> [<保留关键字> ...]"
-    echo "例子: $0 data/multicam_multiimu cam1_imu1 cam2_imu2 cam3_imu1:mp4"
+if [ "$#" -lt 1 ]; then
+    echo "用法: SITE=yingpeng $0 [-y] <目录>"
+    echo "   或: $0 [-y] <目录> <保留关键字> [<保留关键字> ...]"
+    echo "例子: $0 data/multicam_multiimu/2026_12_2_yingpeng"
     exit 1
 fi
 
@@ -46,6 +55,45 @@ shift
 if [ ! -d "$DIR" ]; then
     echo "目录不存在: $DIR"
     exit 1
+fi
+
+# 命令行没手写保留关键字时，自动从场地文件（sites/<SITE>.env）读 KEEP_PAIRS
+SITE_LABEL=""
+if [ "$#" -eq 0 ]; then
+    SITE="${SITE:-}"
+    if [ -z "$SITE" ]; then
+        _base="$(basename "${DIR%/}")"
+        case "$_base" in
+            *_yingpeng) SITE="yingpeng" ;;
+        esac
+    fi
+    if [ -z "$SITE" ] && [ -f "$SCRIPT_DIR/sites/.current" ]; then
+        SITE="$(tr -d '\r\n ' < "$SCRIPT_DIR/sites/.current")"
+    fi
+    if [ -n "$SITE" ] && [ ! -f "$SCRIPT_DIR/sites/${SITE}.env" ]; then
+        for _f in "$SCRIPT_DIR"/sites/*.env; do
+            [ -f "$_f" ] || continue
+            if grep -q "^[[:space:]]*SITE_ALIAS=[\"']\?${SITE}[\"']\?[[:space:]]*\$" "$_f"; then
+                SITE="$(basename "$_f" .env)"
+                break
+            fi
+        done
+    fi
+    if [ -n "$SITE" ] && [ -f "$SCRIPT_DIR/sites/${SITE}.env" ]; then
+        _saved_keep="${KEEP_PAIRS:-}"
+        # shellcheck disable=SC1090
+        . "$SCRIPT_DIR/sites/${SITE}.env"
+        [ -n "$_saved_keep" ] && KEEP_PAIRS="$_saved_keep"
+        SITE_LABEL="$SITE"
+    fi
+    if [ -z "${KEEP_PAIRS:-}" ]; then
+        echo "未指定保留关键字，且未能从 SITE / sites/.current 读取到 KEEP_PAIRS。"
+        echo "用法: SITE=yingpeng $0 <目录>"
+        echo "   或: $0 <目录> <保留关键字> [<保留关键字> ...]"
+        exit 1
+    fi
+    # shellcheck disable=SC2086
+    set -- $KEEP_PAIRS
 fi
 
 # 构造 find 的排除条件：每个保留关键字展开成对应扩展名的 -name 匹配
@@ -64,6 +112,7 @@ done
 keep_args=("${keep_args[@]:1}")
 
 echo "扫描目录: $DIR"
+[ -n "$SITE_LABEL" ] && echo "场地配置: $SITE_LABEL (sites/${SITE_LABEL}.env)"
 echo "保留关键字: $*"
 echo
 
