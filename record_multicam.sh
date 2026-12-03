@@ -742,6 +742,13 @@ fi
 echo "  只想认摄像头、不录数据：先退出，改跑 ./debug_cameras.sh"
 trap 'rm -f "$LOCK"' EXIT
 
+# 导出采集机标识给 roam_client.py（向 192.168.2.140 上报心跳 & 参与屋里/户外蓝牙智能漫游）
+export SITE="${SITE:-}"
+export SITE_ALIAS="${SITE_ALIAS:-}"
+export ROAM_COLLECTOR_ID="${ROAM_COLLECTOR_ID:-${SITE_ALIAS:-${SITE:-}}}"
+export HUB_URL="${HUB_URL:-http://192.168.2.140:8283}"
+export ROAM_MODE="${ROAM_MODE:-1}"
+
 # 摄像头驱动偶尔会把整个进程带崩：OpenCV 在 Windows MSMF 后端上遇到设备掉线，
 # 会直接段错误（Segmentation fault），Python 层接不住。2026-11 那次 cam6 拔线
 # 11 小时后就撞上了，进程一死，六路摄像头和所有 IMU 一起停，后面的数据全没了。

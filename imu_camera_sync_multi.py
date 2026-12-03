@@ -158,6 +158,7 @@ class SharedScanner:
     def __init__(self, max_age_s: float = 15.0):
         self.max_age_s = max_age_s
         self._seen: dict[str, tuple[object, float]] = {}  # 地址(大写) -> (BLEDevice, 最后见到的时间)
+        self._rssi: dict[str, tuple[float, float]] = {}   # 地址(大写) -> (RSSI dBm, 最后见到的时间)
         self._scanner = None
         self.last_detect = time.monotonic()
         self.restarts = 0
@@ -182,10 +183,27 @@ class SharedScanner:
 
     def _on_detect(self, device, _adv_data):
         now = time.monotonic()
-        self._seen[device.address.upper()] = (device, now)
+        addr = device.address.upper()
+        self._seen[addr] = (device, now)
+        rssi = getattr(_adv_data, 'rssi', None)
+        if rssi is None:
+            rssi = getattr(device, 'rssi', None)
+        if isinstance(rssi, (int, float)):
+            self._rssi[addr] = (float(rssi), now)
         self.last_detect = now
         self.reset_policy.on_advert()
         self.stall_limit_s = self.STALL_RESTART_S
+
+    def get_rssi(self, address: str | None, max_age_s: float = 15.0) -> float | None:
+        if not address:
+            return None
+        rec = self._rssi.get(str(address).upper())
+        if rec is None:
+            return None
+        val, ts = rec
+        if time.monotonic() - ts > max_age_s:
+            return None
+        return val
 
     async def start(self):
         self._scanner = BleakScanner(detection_callback=self._on_detect)
@@ -464,7 +482,7 @@ def should_blind_connect(since_blind_s: float, have_mac: bool,
     return have_mac and since_blind_s >= interval_s
 
 
-async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_max_backoff: float = 300.0):
+async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_max_backoff: float = 300.0, roam=None):
     """
     自动重连：BLE 信号太差（比如项圈被狗压在身下）会导致连接被判定为真正
     断开，而不只是丢几个包。断开后不退出协程，而是从共享扫描器(SharedScanner)
@@ -557,6 +575,11 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
     rescans_done = 0                # 为等这个设备的广播，已经要求重建过几次扫描器
     last_blind = time.monotonic()   # 上次盲连是什么时候（一开始不用马上盲连）
     while not stop_event.is_set():
+        # 智能漫游调度：当前归属在别的采集机（如屋里已稳定连接），本机暂不抢连
+        if roam is not None and not roam.should_connect(device.label):
+            waiting_since = time.monotonic()
+            await asyncio.sleep(1.0)
+            continue
         # 纯内存查表，不发起任何蓝牙操作，找不到就等1秒再查，可以一直这样
         # 查下去，不管设备缺席多久都不会给蓝牙栈增加负担。
         ble_device = scanner.find(
@@ -672,12 +695,20 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
             device.last_sample_ts = time.time()
             device.connected = True
             stale = False
+            released = False
             while not stop_event.is_set() and not disconnected.is_set():
                 await asyncio.sleep(0.1)
+                if roam is not None and roam.should_release(device.label):
+                    released = True
+                    break
                 if time.time() - device.last_sample_ts > NO_DATA_TIMEOUT_S:
                     stale = True
                     break
             device.connected = False
+            if released:
+                owner = roam.owner_of(device.label) if roam is not None else ''
+                print(f'[{device.label}] 漫游调度：交由 {owner or "其它采集机"} 接管，主动松手')
+                continue
             if stale:
                 print(f'[{device.label}] 连接未断但 {NO_DATA_TIMEOUT_S:.0f}s 没收到数据（假死），主动断开重连...')
                 if ble_device is not None:
@@ -959,11 +990,17 @@ def ble_thread_main(devices: list[ImuDevice], scan_timeout: float, reconnect_max
         # 的说明）；hicc 设备是直接按 MAC 地址连接，不走扫描这条路，不受影响。
         scanner = SharedScanner()
         await scanner.start()
+        roam = None
+        try:
+            from roam_client import RoamController
+            roam = RoamController(devices, scanner=scanner)
+        except Exception as _e:
+            print(f'[漫游调度] 加载失败（已忽略，继续本地独立模式）: {_e}')
         try:
             labeled_tasks = []
             for d in devices:
                 if d.dev_type == 'wit':
-                    labeled_tasks.append((d.label, run_wit_device(d, scanner, reconnect_max_backoff)))
+                    labeled_tasks.append((d.label, run_wit_device(d, scanner, reconnect_max_backoff, roam=roam)))
                 else:
                     labeled_tasks.append((d.label, run_hicc_device(d, scan_timeout, reconnect_max_backoff)))
             # return_exceptions=True：某一个设备的协程如果出了没兜住的异常，
@@ -972,6 +1009,8 @@ def ble_thread_main(devices: list[ImuDevice], scan_timeout: float, reconnect_max
             # gather() 就直接把异常冒泡出去，把整个程序干掉。
             if any(d.dev_type == 'wit' for d in devices):
                 labeled_tasks.append(('扫描器看门狗', scanner.watchdog(devices)))
+            if roam is not None and roam.enabled:
+                labeled_tasks.append(('漫游调度心跳', roam.run(stop_event)))
             results = await asyncio.gather(*(t for _, t in labeled_tasks), return_exceptions=True)
             for (label, _), result in zip(labeled_tasks, results):
                 if isinstance(result, Exception):
