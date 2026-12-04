@@ -25,7 +25,7 @@ import urllib.request
 
 
 class RoamController:
-    def __init__(self, devices: list, scanner=None):
+    def __init__(self, devices: list, scanner=None, cameras=None):
         raw_url = os.environ.get("HUB_URL", "http://192.168.2.140:8283").strip()
         self.enabled = raw_url.lower() not in ("", "0", "off", "false", "none")
         self.hub_url = raw_url.rstrip("/")
@@ -39,14 +39,16 @@ class RoamController:
         self.site = (os.environ.get("SITE") or self.collector_id).strip()
         self.role = os.environ.get("ROAM_ROLE", "").strip() or None
         self.hostname = socket.gethostname()
-        self.devices = devices
+        self.devices = devices or []
         self.scanner = scanner
+        self.cameras = cameras or []
 
         self._release: set[str] = set()
         self._owners: dict[str, dict] = {}
         self._server_roam_enabled = True
         self._last_ok = 0.0
         self._last_err_log = 0.0
+        self._last_snap_ts = 0.0
         self._prev_acc: dict[str, tuple[float, float, float]] = {}
         self._still_since: dict[str, float] = {}
 
@@ -124,11 +126,35 @@ class RoamController:
                 "still_sec": self._update_still_sec(d, now),
             })
 
+        cams_payload = []
+        now_wall = time.time()
+        for c in self.cameras:
+            is_down = bool(getattr(c, "down", False))
+            down_s = 0.0
+            if is_down and hasattr(c, "down_seconds"):
+                try:
+                    down_s = round(float(c.down_seconds(now_wall)), 1)
+                except Exception:
+                    down_s = 0.0
+            fps = 0.0
+            if not is_down:
+                try:
+                    fps = float(len(getattr(c, "ts_window", ()) or ()))
+                except Exception:
+                    fps = 0.0
+            cams_payload.append({
+                "label": str(getattr(c, "label", "")),
+                "connected": not is_down,
+                "fps": round(fps, 1),
+                "down_sec": down_s,
+            })
+
         body = {
             "collector_id": self.collector_id,
             "hostname": self.hostname,
             "site": self.site,
             "role": self.role,
+            "cameras": cams_payload,
             "imus": imus_payload,
         }
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -142,10 +168,57 @@ class RoamController:
             raw = json.loads(resp.read().decode("utf-8"))
         return raw.get("data", raw) if isinstance(raw, dict) else None
 
+    def _upload_snapshots_once(self) -> None:
+        if not self.cameras:
+            return
+        try:
+            import cv2
+        except Exception:
+            return
+        import urllib.parse
+        cid_q = urllib.parse.quote(self.collector_id, safe="")
+        for c in self.cameras:
+            if getattr(c, "down", False):
+                continue
+            frame = getattr(c, "last_frame", None)
+            if frame is None:
+                try:
+                    lk = getattr(c, "_latest_lock", None)
+                    if lk is not None:
+                        with lk:
+                            lat = getattr(c, "_latest", None)
+                            if lat and lat[0] and lat[1] is not None:
+                                frame = lat[1]
+                except Exception:
+                    frame = None
+            if frame is None:
+                continue
+            try:
+                h, w = frame.shape[:2]
+                if w > 480:
+                    nh = max(1, int(round(h * 480.0 / w)))
+                    small = cv2.resize(frame, (480, nh))
+                else:
+                    small = frame
+                ok_enc, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
+                if not ok_enc:
+                    continue
+                cam_q = urllib.parse.quote(str(getattr(c, "label", "cam")), safe="")
+                req = urllib.request.Request(
+                    f"{self.hub_url}/api/v1/collector/snapshot/{cid_q}/{cam_q}",
+                    data=buf.tobytes(),
+                    headers={"Content-Type": "image/jpeg"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as _r:
+                    _r.read()
+            except Exception:
+                pass
+
     async def run(self, stop_event) -> None:
         if not self.enabled:
             return
-        print(f"[漫游调度] 已开启心跳上报 → {self.hub_url} (collector={self.collector_id}, roam={'ON' if self.roam_mode else 'OFF'})")
+        print(f"[漫游调度] 已开启心跳上报 → {self.hub_url} (collector={self.collector_id}, roam={'ON' if self.roam_mode else 'OFF'}, cams={len(self.cameras)})")
         while not stop_event.is_set():
             try:
                 res = await asyncio.to_thread(self._send_once)
@@ -154,6 +227,9 @@ class RoamController:
                     self._server_roam_enabled = bool(res.get("roam_enabled", True))
                     self._release = {str(x).lower() for x in (res.get("release_imus") or [])}
                     self._owners = res.get("owners") or {}
+                if self.cameras and (time.monotonic() - self._last_snap_ts) >= 12.0:
+                    self._last_snap_ts = time.monotonic()
+                    await asyncio.to_thread(self._upload_snapshots_once)
             except Exception as e:
                 now = time.monotonic()
                 if now - self._last_err_log > 60.0:

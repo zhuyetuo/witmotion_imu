@@ -1680,16 +1680,13 @@ def main():
     ]
 
     t = None
-    if devices:
-        # 没有 IMU 设备时（纯摄像头预览模式）不启动这个线程——它的
-        # run_all() 在设备列表为空时会立刻 gather() 完，finally 里的
-        # stop_event.set() 会跟着马上触发，导致摄像头主循环还没真正开始
-        # 就被当成"该停止了"，一tick都抓不到就退出。
+    if devices or cameras:
         t = threading.Thread(target=ble_thread_main,
-                             args=(devices, args.scan_timeout, args.reconnect_max_backoff), daemon=True)
+                             args=(devices, args.scan_timeout, args.reconnect_max_backoff, cameras), daemon=True)
         t.start()
-        print('等待 BLE 连接中...')
-        time.sleep(2.0)
+        if devices:
+            print('等待 BLE 连接中...')
+            time.sleep(2.0)
 
     run_cameras(args, cameras, devices, pair_filter)
 

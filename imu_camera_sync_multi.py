@@ -986,7 +986,7 @@ def precheck_devices(devices: list[ImuDevice], scan_timeout: float = 12.0) -> li
     return blocking
 
 
-def ble_thread_main(devices: list[ImuDevice], scan_timeout: float, reconnect_max_backoff: float = 300.0):
+def ble_thread_main(devices: list[ImuDevice], scan_timeout: float, reconnect_max_backoff: float = 300.0, cameras=None):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
@@ -994,11 +994,12 @@ def ble_thread_main(devices: list[ImuDevice], scan_timeout: float, reconnect_max
         # 整个录制过程只开一个常驻扫描器，所有 wit 设备共用（见 SharedScanner
         # 的说明）；hicc 设备是直接按 MAC 地址连接，不走扫描这条路，不受影响。
         scanner = SharedScanner()
-        await scanner.start()
+        if devices:
+            await scanner.start()
         roam = None
         try:
             from roam_client import RoamController
-            roam = RoamController(devices, scanner=scanner)
+            roam = RoamController(devices, scanner=scanner if devices else None, cameras=cameras)
         except Exception as _e:
             print(f'[漫游调度] 加载失败（已忽略，继续本地独立模式）: {_e}')
         try:
