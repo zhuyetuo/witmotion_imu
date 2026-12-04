@@ -26,17 +26,17 @@ import subprocess
 import sys
 import time
 
-RESTARTS_BEFORE_RESET = 3       # 扫描器连着重建这么多次、期间零广播 → 复位适配器
-RESET_COOLDOWN_S = 900.0        # 两次复位最少隔 15 分钟
+RESTARTS_BEFORE_RESET = 3       # 扫描器连着重建这么多次、期间零广播 → 触发温和自愈
+RESET_COOLDOWN_S = 1800.0       # 两次自愈最少隔 30 分钟（避免频繁折腾驱动）
 _PS_TIMEOUT_S = 90.0
 
-# 物理适配器的 InstanceId 以 USB\ 或 PCI\ 开头；蓝牙类下面别的都是它的子设备
-# （BTHENUM\、BTH\ ……），禁用那些没用
-_PS_FIND = (
+# 只找独立的 USB 蓝牙适配器（绝不碰 PCI\ 主板 Wi-Fi/蓝牙一体卡，防止误伤 Wi-Fi 和远程 VPN）
+_PS_FIND_USB = (
     "Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | "
-    "Where-Object { $_.InstanceId -like 'USB\\*' -or $_.InstanceId -like 'PCI\\*' } | "
+    "Where-Object { $_.InstanceId -like 'USB\\*' } | "
     "Select-Object -ExpandProperty InstanceId"
 )
+_PS_FIND = _PS_FIND_USB
 
 
 def enabled() -> bool:
@@ -83,26 +83,36 @@ def find_adapters() -> list[str]:
 
 
 def reset_adapter(reason: str = '') -> tuple[bool, str]:
-    """禁用 → 等 3 秒 → 启用。同步、阻塞（最多一分半），调用方放到线程里跑。"""
+    """分级温和自愈（绝不误伤 Wi-Fi/VPN）：
+    1. 先重启 Windows 蓝牙支持服务 bthserv（不碰网卡，救活绝大多数 WinRT 假死）；
+    2. 若检测到独立 USB 蓝牙适配器，再仅对 USB\\* 蓝牙做一次禁用→3秒→启用。"""
     ok, why = available()
     if not ok:
         return False, why
-    ids = find_adapters()
-    if not ids:
-        return False, '设备管理器里找不到 USB/PCI 的蓝牙适配器（Get-PnpDevice -Class Bluetooth 没结果）'
-    print(f'[蓝牙] {reason}：复位适配器（禁用再启用）{ids}')
+
+    # 第 1 级：重启 bthserv 服务（不碰 Wi-Fi/PCIe）
+    print(f'[蓝牙] {reason}：第 1 级自愈 → 重启蓝牙服务 bthserv...')
+    svc_code, svc_out = _ps("Restart-Service -Name bthserv -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2")
+    usb_ids = find_adapters()
+    if not usb_ids:
+        if svc_code == 0:
+            return True, '已重启 bthserv 蓝牙服务（跳过板载 PCI 网卡以保护 Wi-Fi/VPN）'
+        return False, f'重启 bthserv 失败 ({svc_code})：{svc_out.strip()[:200]}'
+
+    # 第 2 级：仅复位独立 USB 蓝牙适配器
+    print(f'[蓝牙] 第 2 级自愈 → 复位独立 USB 蓝牙适配器 {usb_ids}')
     lines = []
-    for iid in ids:
+    for iid in usb_ids:
         q = iid.replace("'", "''")
         lines.append(f"Disable-PnpDevice -InstanceId '{q}' -Confirm:$false -ErrorAction Stop")
     lines.append('Start-Sleep -Seconds 3')
-    for iid in ids:
+    for iid in usb_ids:
         q = iid.replace("'", "''")
         lines.append(f"Enable-PnpDevice -InstanceId '{q}' -Confirm:$false -ErrorAction Stop")
     code, out = _ps('; '.join(lines))
     if code != 0:
         return False, f'PowerShell 退出码 {code}：{out.strip()[:300]}'
-    return True, f'已复位 {len(ids)} 个适配器'
+    return True, f'已重启 bthserv 并复位 {len(usb_ids)} 个独立 USB 蓝牙适配器'
 
 
 class ResetPolicy:

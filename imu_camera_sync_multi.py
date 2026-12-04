@@ -163,6 +163,10 @@ class SharedScanner:
         self.last_detect = time.monotonic()
         self.restarts = 0
         self._restart_lock = asyncio.Lock()
+        # 全局 BLE 握手互斥锁：Windows WinRT / 蓝牙芯片硬件同一时刻只能处理 1 个 GATT 握手，
+        # 多路并发 connect() 是把蓝牙适配器打进假死的第一大杀手；串行排队 + 0.8s 喘息彻底杜绝。
+        self.connect_lock = asyncio.Lock()
+        self.CONNECT_GAP_S = 0.8
         self._last_restart = 0.0
         self._last_match_err = None
         # 重建扫描器救不回来的那种（整个适配器假死，一条广播都收不到）：复位适配器。
@@ -510,11 +514,8 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
     # 这里的退避只针对"设备已经通过广播确认在线，但连接握手/订阅Notify失败"
     # 这种情况——比"设备压根没开机/没电"少见得多，稍微退避一下即可，封顶值
     # 复用 reconnect_max_backoff（默认300秒），不会造成明显延迟。
-    BASE_BACKOFF = 2.0
-    # 走到这一步说明设备的广播是能收到的（就在附近、有电），连接握手失败多半是
-    # 蓝牙栈一时抽风或缓存的设备对象陈旧，不该像"设备压根不在"那样退避到 5 分钟
-    # ——那样信号恢复后要白等好几分钟。封顶 30s 够了。
-    MAX_BACKOFF = min(reconnect_max_backoff, 30.0)
+    BASE_BACKOFF = 5.0
+    MAX_BACKOFF = min(reconnect_max_backoff, 60.0)
     backoff = BASE_BACKOFF
     # 连接"看起来还在"但一直没有数据：WinRT 上设备信号断了有时不会触发
     # disconnected_callback，协程就永远卡在"已连接"的循环里等一个不会来的
@@ -596,20 +597,21 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
             if waited - last_report >= 300:
                 last_report = waited
                 print(f'[{device.label}] 仍未收到广播，已等待 {waited / 60:.0f} 分钟')
-            # 缺席很久 + 别的设备照常在收数据：放慢，别整天折腾蓝牙栈
+            # 缺席很久 + 别的设备照常在收数据：绝不动全局扫描器（避免折腾 WinRT 蓝牙栈）
             calm = rescans_done >= MAX_RESCANS_FOR_ABSENT and scanner.data_flowing()
             if waited >= (max(rescan_after, ABSENT_CALM_INTERVAL_S) if calm else rescan_after):
-                # 广播收不到不一定是设备的问题，也可能是本机适配器留着陈旧状态。
-                # 重建几次还收不到就把间隔拉长（见 ABSENT_RESCAN_MIN_INTERVAL_S），
-                # **但不停下来**——停下来就再也出不去了。
-                scanner_alive = (time.monotonic() - scanner.last_detect) < scanner.STALL_RESTART_S
-                await scanner.restart(f'{device.label} 已 {waited / 60:.0f} 分钟收不到广播')
-                rescans_done += 1
-                rescan_after = next_rescan_after(
-                    rescan_after, rescans_done, scanner_alive,
-                    MAX_RESCANS_FOR_ABSENT, WAIT_ADVERT_RESCAN_MAX_S)
-                waiting_since = time.monotonic()
-                last_report = 0.0
+                if scanner.data_flowing():
+                    waiting_since = time.monotonic()
+                    last_report = 0.0
+                else:
+                    scanner_alive = (time.monotonic() - scanner.last_detect) < scanner.STALL_RESTART_S
+                    await scanner.restart(f'{device.label} 已 {waited / 60:.0f} 分钟收不到广播')
+                    rescans_done += 1
+                    rescan_after = next_rescan_after(
+                        rescan_after, rescans_done, scanner_alive,
+                        MAX_RESCANS_FOR_ABSENT, WAIT_ADVERT_RESCAN_MAX_S)
+                    waiting_since = time.monotonic()
+                    last_report = 0.0
 
             # 隔一阵子直接按 MAC 盲连一次，不等广播。这是"重启命令就好了"里
             # 光靠重建扫描器复现不出来的那一半：陈旧的连接记录要靠新的 connect
@@ -659,38 +661,41 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
         else:
             target = (device.mac or ble_device.address) if fails >= FAILS_BEFORE_ADDRESS_MODE else ble_device
         client = BleakClient(target, disconnected_callback=on_disconnect)
+        timed_out = False
         try:
-            # 整个握手过程都套超时，绝不允许无限期卡住（见 CONNECT_TIMEOUT_S）
-            await asyncio.wait_for(client.connect(), timeout=CONNECT_TIMEOUT_S)
-            if ble_device is None:
-                print(f'[{device.label}] 盲连成功: {target}（这台设备其实在，'
-                      f'只是广播没上报到本机——陈旧的蓝牙栈状态）')
-            else:
-                print(f'[{device.label}] WitMotion 已连接: {ble_device.name}  {ble_device.address}')
-                _warn_label_mismatch(device, ble_device)
-                device.mac = ble_device.address
-            # 盲连成功也算它回来了：重连的各种计时全部归零，否则下一次断开
-            # 还按"缺席很久"的长间隔来，白等半小时
-            waiting_since = time.monotonic()
-            rescan_after = WAIT_ADVERT_RESCAN_S
-            rescans_done = 0
-            last_report = 0.0
-            subscribed = None
-            for uuid in DEFAULT_NOTIFY_CANDIDATES:
-                try:
-                    await asyncio.wait_for(
-                        client.start_notify(uuid, lambda s, d: on_data(s, d, buf)),
-                        timeout=SUBSCRIBE_TIMEOUT_S,
-                    )
-                    subscribed = uuid
-                    break
-                except Exception:
+            # 串行排队握手（connect + start_notify）：防止多路并发握手把 Windows WinRT 蓝牙栈打死
+            async with scanner.connect_lock:
+                if stop_event.is_set() or (roam is not None and not roam.should_connect(device.label)):
                     continue
-            if subscribed is None:
-                print(f'[{device.label}] 订阅 Notify 失败，{backoff:.0f}秒后重试...')
-                raise RuntimeError('订阅失败')
-            print(f'[{device.label}] 已订阅: {subscribed}')
-            backoff = BASE_BACKOFF  # 连上了，重置退避，下次断连从2秒开始重试
+                await asyncio.wait_for(client.connect(), timeout=CONNECT_TIMEOUT_S)
+                if ble_device is None:
+                    print(f'[{device.label}] 盲连成功: {target}（这台设备其实在，'
+                          f'只是广播没上报到本机——陈旧的蓝牙栈状态）')
+                else:
+                    print(f'[{device.label}] WitMotion 已连接: {ble_device.name}  {ble_device.address}')
+                    _warn_label_mismatch(device, ble_device)
+                    device.mac = ble_device.address
+                waiting_since = time.monotonic()
+                rescan_after = WAIT_ADVERT_RESCAN_S
+                rescans_done = 0
+                last_report = 0.0
+                subscribed = None
+                for uuid in DEFAULT_NOTIFY_CANDIDATES:
+                    try:
+                        await asyncio.wait_for(
+                            client.start_notify(uuid, lambda s, d: on_data(s, d, buf)),
+                            timeout=SUBSCRIBE_TIMEOUT_S,
+                        )
+                        subscribed = uuid
+                        break
+                    except Exception:
+                        continue
+                if subscribed is None:
+                    print(f'[{device.label}] 订阅 Notify 失败，{backoff:.0f}秒后重试...')
+                    raise RuntimeError('订阅失败')
+                print(f'[{device.label}] 已订阅: {subscribed}')
+                await asyncio.sleep(scanner.CONNECT_GAP_S)
+            backoff = BASE_BACKOFF  # 连上了，重置退避
             fails = 0
             device.last_sample_ts = time.time()
             device.connected = True
@@ -718,6 +723,7 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
                 print(f'[{device.label}] 连接断开（信号问题），尝试自动重连...')
                 continue
         except asyncio.TimeoutError:
+            timed_out = True
             if stop_event.is_set():
                 break
             device.connected = False
@@ -725,7 +731,7 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
             if ble_device is not None:
                 scanner.evict(ble_device.address)
             print(f'[{device.label}] 连接/订阅超时（第 {fails} 次），{backoff:.0f}秒后重试...')
-            if fails == FAILS_BEFORE_RESCAN:
+            if fails == FAILS_BEFORE_RESCAN and not scanner.data_flowing():
                 await scanner.restart(f'{device.label} 广播收得到但连不上')
             await _wait_and_backoff()
             continue
@@ -734,23 +740,22 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
                 break
             device.connected = False
             fails += 1
-            # 用缓存的设备对象连不上，把它从扫描器缓存里踢掉，等一条新广播拿新对象
-            # 再试——离线很久又回来的设备，旧对象里的句柄经常已经失效
             if ble_device is not None:
                 scanner.evict(ble_device.address)
             print(f'[{device.label}] 连接异常: {e}（第 {fails} 次），{backoff:.0f}秒后重试...')
-            if fails == FAILS_BEFORE_RESCAN:
+            if fails == FAILS_BEFORE_RESCAN and not scanner.data_flowing():
                 await scanner.restart(f'{device.label} 广播收得到但连不上')
             await _wait_and_backoff()
             continue
         finally:
-            # 不管怎么退出这一轮，都要确保底层连接被释放：残留的半开连接会让
-            # BlueZ 认为设备还连着，下一次 connect 直接失败或者卡住
             device.connected = False
             try:
                 await asyncio.wait_for(client.disconnect(), timeout=5.0)
             except Exception:
                 pass
+            if timed_out:
+                # 给 WinRT 内核留 3 秒释放陈旧 GATT 句柄，避免句柄池打满导致蓝牙假死
+                await asyncio.sleep(3.0)
         break
     print(f'[{device.label}] WitMotion 已断开')
 
