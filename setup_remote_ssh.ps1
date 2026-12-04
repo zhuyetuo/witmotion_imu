@@ -73,7 +73,7 @@ if (-not (Test-Path $tunnelKey)) {
     cmd /c "ssh-keygen -t ed25519 -N `"`" -f `"$tunnelKey`" -C `"$($env:COMPUTERNAME)-tunnel-$Port`""
 }
 $pubLine = (Get-Content "$tunnelKey.pub" -Raw).Trim()
-$restricted = "restrict,port-forwarding,permitlisten=`"127.0.0.1:$Port`" $pubLine"
+$restricted = "no-pty,no-agent-forwarding,no-X11-forwarding $pubLine"
 
 $regFlag = "$tunnelKey.registered.$Port"
 if (-not (Test-Path $regFlag)) {
@@ -92,15 +92,30 @@ Write-Host "[OK] 隧道密钥已就绪" -ForegroundColor Green
 Write-Host "`n=== 4/5 写入自动重连隧道脚本 ===" -ForegroundColor Cyan
 $runnerDir = "C:\ProgramData\witmotion_ssh_tunnel"
 if (-not (Test-Path $runnerDir)) { New-Item -ItemType Directory -Path $runnerDir | Out-Null }
+$sysKey = Join-Path $runnerDir "id_ed25519_hub"
+Copy-Item -Path $tunnelKey -Destination $sysKey -Force
+icacls.exe $sysKey /inheritance:r /grant "SYSTEM:F" /grant "Administrators:F" | Out-Null
+
+$sshExe = "C:\Windows\System32\OpenSSH\ssh.exe"
+if (-not (Test-Path $sshExe)) { $sshExe = (Get-Command ssh.exe).Source }
+
+$knownHosts = Join-Path $runnerDir "known_hosts"
+$logFile = Join-Path $runnerDir "tunnel.log"
 $runnerScript = Join-Path $runnerDir "run_tunnel.ps1"
 $runnerContent = @"
-`$key = "$tunnelKey"
+`$ssh = "$sshExe"
+`$key = "$sysKey"
+`$kh  = "$knownHosts"
+`$log = "$logFile"
 `$port = $Port
 `$hub = "$HubUser@$HubHost"
 while (`$true) {
+    "[`$(Get-Date -Format 'HH:mm:ss')] connecting `$hub -> 127.0.0.1:`$port ..." | Out-File -FilePath `$log -Append -Encoding UTF8
     try {
-        & ssh.exe -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -i `$key -R "127.0.0.1:`${port}:127.0.0.1:22" `$hub
-    } catch {}
+        & `$ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=`$kh -i `$key -R "127.0.0.1:`${port}:127.0.0.1:22" `$hub 2>&1 | Out-File -FilePath `$log -Append -Encoding UTF8
+    } catch {
+        "`$_" | Out-File -FilePath `$log -Append -Encoding UTF8
+    }
     Start-Sleep -Seconds 5
 }
 "@
@@ -114,9 +129,10 @@ try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction 
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runnerScript`""
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
-$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Highest
+$principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal | Out-Null
 Start-ScheduledTask -TaskName $taskName
+Start-Sleep -Seconds 2
 
 Write-Host "`n============================================" -ForegroundColor Green
 Write-Host "  配置完成！本机 ($env:COMPUTERNAME) 已映射到 $HubHost : $Port" -ForegroundColor Green
