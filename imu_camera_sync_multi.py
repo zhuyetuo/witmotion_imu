@@ -45,6 +45,8 @@
 import log_setup
 import argparse
 import asyncio
+import gc
+import socket
 import csv
 import os
 import re
@@ -198,10 +200,34 @@ class SharedScanner:
         self.reset_policy.on_advert()
         self.stall_limit_s = self.STALL_RESTART_S
 
+    def resolve_mac(self, ident: str | None) -> str | None:
+        """按设备名（如 WT10）从已扫描到的广播缓存中解析真实 MAC 地址。"""
+        if not ident:
+            return None
+        raw = str(ident).strip()
+        if not raw or raw.lower() == "unknown":
+            return None
+        if raw.upper() in self._seen:
+            return raw.upper()
+        try:
+            dev, _err = match_by_name(raw, self._seen.values())
+            if dev is not None and getattr(dev, "address", None):
+                return str(dev.address).upper()
+        except Exception:
+            pass
+        return None
+
     def get_rssi(self, address: str | None, max_age_s: float = 15.0) -> float | None:
         if not address:
             return None
-        rec = self._rssi.get(str(address).upper())
+        raw = str(address).strip()
+        if not raw or raw.lower() == "unknown":
+            return None
+        rec = self._rssi.get(raw.upper())
+        if rec is None:
+            resolved = self.resolve_mac(raw)
+            if resolved:
+                rec = self._rssi.get(resolved)
         if rec is None:
             return None
         val, ts = rec
@@ -486,6 +512,17 @@ def should_blind_connect(since_blind_s: float, have_mac: bool,
     return have_mac and since_blind_s >= interval_s
 
 
+def _ble_self_heal_enabled() -> bool:
+    """单设备 WinRT 句柄自愈灰度开关：默认仅在影棚主机 DESKTOP-82JAHLP 启用，
+    狗场主机保持原逻辑不变；也可通过环境变量 BLE_SELF_HEAL=1/0 显式开关。"""
+    v = os.environ.get("BLE_SELF_HEAL", "").strip()
+    if v in ("1", "true", "True"):
+        return True
+    if v in ("0", "false", "False"):
+        return False
+    return socket.gethostname().upper() == "DESKTOP-82JAHLP"
+
+
 async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_max_backoff: float = 300.0, roam=None):
     """
     自动重连：BLE 信号太差（比如项圈被狗压在身下）会导致连接被判定为真正
@@ -562,10 +599,13 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
     # 积累一夜足够把 WinRT 的蓝牙服务拖到假死，只能重启电脑。
     MAX_RESCANS_FOR_ABSENT = 3
 
-    async def _wait_and_backoff():
+    self_heal = _ble_self_heal_enabled()
+
+    async def _wait_and_backoff(has_adv: bool = False):
         nonlocal backoff
-        await asyncio.sleep(backoff)
-        backoff = min(backoff * 2, MAX_BACKOFF)
+        cap = min(MAX_BACKOFF, 30.0) if (self_heal and has_adv) else MAX_BACKOFF
+        await asyncio.sleep(min(backoff, cap))
+        backoff = min(backoff * 2, cap)
 
     is_mac = bool(_MAC_RE.match(device.ident))
     first_attempt = True
@@ -658,9 +698,19 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
         # 盲连没有 BLEDevice 对象，只能按地址连
         if ble_device is None:
             target = device.mac or device.ident
+        elif self_heal and fails >= FAILS_BEFORE_ADDRESS_MODE:
+            # 奇偶交替：避免永久死锁在 MAC 字符串模式，轮流尝试新鲜广播句柄
+            target = (device.mac or ble_device.address) if (fails % 2 == 1) else ble_device
         else:
             target = (device.mac or ble_device.address) if fails >= FAILS_BEFORE_ADDRESS_MODE else ble_device
-        client = BleakClient(target, disconnected_callback=on_disconnect)
+        if self_heal and sys.platform == "win32":
+            try:
+                client = BleakClient(target, disconnected_callback=on_disconnect,
+                                     winrt={"use_cached_services": False})
+            except TypeError:
+                client = BleakClient(target, disconnected_callback=on_disconnect)
+        else:
+            client = BleakClient(target, disconnected_callback=on_disconnect)
         timed_out = False
         try:
             # 串行排队握手（connect + start_notify）：防止多路并发握手把 Windows WinRT 蓝牙栈打死
@@ -733,7 +783,7 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
             print(f'[{device.label}] 连接/订阅超时（第 {fails} 次），{backoff:.0f}秒后重试...')
             if fails == FAILS_BEFORE_RESCAN and not scanner.data_flowing():
                 await scanner.restart(f'{device.label} 广播收得到但连不上')
-            await _wait_and_backoff()
+            await _wait_and_backoff(has_adv=not blind)
             continue
         except Exception as e:
             if stop_event.is_set():
@@ -745,7 +795,7 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
             print(f'[{device.label}] 连接异常: {e}（第 {fails} 次），{backoff:.0f}秒后重试...')
             if fails == FAILS_BEFORE_RESCAN and not scanner.data_flowing():
                 await scanner.restart(f'{device.label} 广播收得到但连不上')
-            await _wait_and_backoff()
+            await _wait_and_backoff(has_adv=not blind)
             continue
         finally:
             device.connected = False
@@ -753,6 +803,10 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
                 await asyncio.wait_for(client.disconnect(), timeout=5.0)
             except Exception:
                 pass
+            if self_heal:
+                del client
+                if fails > 0 and fails % 3 == 0:
+                    gc.collect()
             if timed_out:
                 # 给 WinRT 内核留 3 秒释放陈旧 GATT 句柄，避免句柄池打满导致蓝牙假死
                 await asyncio.sleep(3.0)

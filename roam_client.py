@@ -104,11 +104,21 @@ class RoamController:
         now = time.monotonic()
         imus_payload = []
         for d in self.devices:
-            mac = getattr(d, "mac", None) or getattr(d, "ident", "")
+            raw_mac = str(getattr(d, "mac", None) or "").strip()
+            ident = str(getattr(d, "ident", None) or "").strip()
+            mac = raw_mac if (raw_mac and raw_mac.lower() != "unknown") else ""
+            if not mac and self.scanner is not None and hasattr(self.scanner, "resolve_mac"):
+                try:
+                    mac = self.scanner.resolve_mac(ident) or ""
+                except Exception:
+                    mac = ""
             rssi = None
             if self.scanner is not None and hasattr(self.scanner, "get_rssi"):
                 try:
-                    rssi = self.scanner.get_rssi(mac)
+                    if mac:
+                        rssi = self.scanner.get_rssi(mac)
+                    if rssi is None and ident:
+                        rssi = self.scanner.get_rssi(ident)
                 except Exception:
                     rssi = None
             hz = 0.0
@@ -118,7 +128,7 @@ class RoamController:
                 hz = 0.0
             imus_payload.append({
                 "imu": d.label,
-                "mac": str(mac or ""),
+                "mac": mac or raw_mac or ident,
                 "dog_name": str(getattr(d, "dog_name", "") or ""),
                 "connected": bool(getattr(d, "connected", False)),
                 "hz": hz,
