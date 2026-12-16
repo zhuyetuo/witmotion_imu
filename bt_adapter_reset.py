@@ -40,7 +40,7 @@ _PS_FIND = _PS_FIND_USB
 
 
 def enabled() -> bool:
-    return os.environ.get('BT_RESET', '1').strip().lower() not in ('0', 'no', 'off', 'false', 'n')
+    return os.environ.get('BT_RESET', '0').strip().lower() in ('1', 'yes', 'on', 'true', 'y')
 
 
 def is_windows() -> bool:
