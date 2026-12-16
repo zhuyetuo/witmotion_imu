@@ -145,3 +145,45 @@ if __name__ == '__main__':
     ok, msg = reset_adapter('手动')
     print('OK' if ok else '失败', msg)
     print('适配器：', find_adapters())
+
+
+def soft_toggle_enabled() -> bool:
+    """默认开启安全版 WinRT 蓝牙软开关（等价于 Windows 设置里的关蓝牙再开蓝牙，不碰 USB 驱动、绝不引发 Code 43）。"""
+    return os.environ.get('BT_SOFT_TOGGLE', '1').strip().lower() not in ('0', 'no', 'off', 'false', 'n')
+
+
+_PS_SOFT_TOGGLE = r"""
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+Function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+$radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+$bt = $radios | Where-Object { $_.Kind -eq 'Bluetooth' } | Select-Object -First 1
+if (-not $bt) { Write-Output 'NO_BT_RADIO'; exit 2 }
+$r1 = Await ($bt.SetStateAsync([Windows.Devices.Radios.RadioState]::Off)) ([Windows.Devices.Radios.RadioAccessStatus])
+Start-Sleep -Seconds 3
+$r2 = Await ($bt.SetStateAsync([Windows.Devices.Radios.RadioState]::On)) ([Windows.Devices.Radios.RadioAccessStatus])
+Start-Sleep -Seconds 2
+Write-Output ("OK:" + $r1 + "->" + $r2)
+"""
+
+
+def soft_toggle_radio() -> tuple[bool, str]:
+    """用 Windows 官方 WinRT Radio API 软开关蓝牙（Off -> 3s -> On），6 秒恢复 BTHUSB HCI 假死且不锁死驱动。"""
+    if not soft_toggle_enabled():
+        return False, 'BT_SOFT_TOGGLE=0 关掉了'
+    if not is_windows():
+        return False, '只在 Windows 上做'
+    try:
+        rc, out = _ps(_PS_SOFT_TOGGLE, timeout=30.0)
+        msg = out.strip().splitlines()[-1] if out.strip() else f'rc={rc}'
+        if rc == 0 and 'OK:' in out:
+            return True, msg
+        return False, msg
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
