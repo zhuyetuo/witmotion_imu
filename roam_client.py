@@ -134,6 +134,9 @@ class RoamController:
                 "hz": hz,
                 "rssi": rssi,
                 "still_sec": self._update_still_sec(d, now),
+                "battery_pct": getattr(d, "battery_pct", None),
+                "battery_volts": getattr(d, "battery_volts", None),
+                "battery_charging": bool(getattr(d, "battery_charging", False)),
             })
 
         cams_payload = []

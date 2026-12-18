@@ -529,6 +529,31 @@ DEFAULT_NOTIFY_CANDIDATES = [
     '0000ffe5-0000-1000-8000-00805f9a34fb',
 ]
 
+DEFAULT_WRITE_CANDIDATES = [
+    '0000ffe9-0000-1000-8000-00805f9a34fb',
+    '0000ffe2-0000-1000-8000-00805f9a34fb',
+]
+CMD_READ_BATTERY = bytes([0xFF, 0xAA, 0x27, 0x64, 0x00])
+TYPE_71 = 0x71
+PACKET_LEN_71 = 20
+
+
+def wit_voltage_to_pct(volts: float) -> int:
+    table = [
+        (3.96, 100), (3.93, 90), (3.87, 75), (3.82, 60), (3.79, 50),
+        (3.77, 40), (3.73, 30), (3.70, 20), (3.68, 15), (3.50, 10), (3.40, 5), (3.20, 0),
+    ]
+    if volts >= table[0][0]:
+        return 100
+    if volts <= table[-1][0]:
+        return 0
+    for idx in range(len(table) - 1):
+        v_hi, p_hi = table[idx]
+        v_lo, p_lo = table[idx + 1]
+        if volts >= v_lo:
+            return int(round(p_lo + ((volts - v_lo) / (v_hi - v_lo)) * (p_hi - p_lo)))
+    return 0
+
 
 class StreamingByteBuffer:
     """累积 BLE notify 推送的字节，按同步头切出完整数据包。同时支持两种帧：
@@ -536,8 +561,9 @@ class StreamingByteBuffer:
     和 0x55 0x60（14字节，只有加速度+角速度，没有角度和芯片时间——关掉欧拉角
     之后设备实际发送的精简帧，实测hexdump确认过）。"""
 
-    def __init__(self):
+    def __init__(self, on_battery=None):
         self.buf = bytearray()
+        self.on_battery = on_battery
 
     def feed(self, data: bytes):
         self.buf.extend(data)
@@ -557,7 +583,20 @@ class StreamingByteBuffer:
             elif t == TYPE_60 and i + PACKET_LEN_60 <= n:
                 packets.append(bytes(self.buf[i:i + PACKET_LEN_60]))
                 i += PACKET_LEN_60
-            elif t in (TYPE_61, TYPE_60):
+            elif t == TYPE_71 and i + PACKET_LEN_71 <= n:
+                pkt71 = bytes(self.buf[i:i + PACKET_LEN_71])
+                i += PACKET_LEN_71
+                if self.on_battery is not None:
+                    reg = pkt71[2] | (pkt71[3] << 8)
+                    if reg == 0x64:
+                        raw = pkt71[4] | (pkt71[5] << 8)
+                        volts = (raw / 100.0) if raw > 200 else (3.2 + (min(100, raw) / 100.0) * 0.9)
+                        pct = wit_voltage_to_pct(volts) if raw > 200 else min(100, raw)
+                        try:
+                            self.on_battery(pct, round(volts, 2), raw)
+                        except Exception:
+                            pass
+            elif t in (TYPE_61, TYPE_60, TYPE_71):
                 # 包头匹配但buffer里剩余字节不够凑出一个完整包，等下一次feed()
                 # 再来的数据补齐，这次先不消费这段留在buffer里。
                 break

@@ -542,7 +542,7 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
     可以查得很勤（1秒一次），设备一恢复广播基本能立刻发现，不用像"重新发起
     一次扫描"那样等一整个扫描窗口。
     """
-    from wit_parse import DEFAULT_NOTIFY_CANDIDATES, StreamingByteBuffer, parse_one_packet
+    from wit_parse import DEFAULT_NOTIFY_CANDIDATES, DEFAULT_WRITE_CANDIDATES, CMD_READ_BATTERY, StreamingByteBuffer, parse_one_packet
 
     def on_data(_, data: bytearray, buf):
         pc_ms = time.time() * 1000.0
@@ -700,7 +700,13 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
         def on_disconnect(_client):
             disconnected.set()
 
-        buf = StreamingByteBuffer()
+        def _on_bat(pct, volts, raw):
+            prev_v = getattr(device, 'battery_volts', None)
+            device.battery_charging = bool(prev_v is not None and (volts - prev_v) >= 0.03)
+            device.battery_pct = int(pct)
+            device.battery_volts = float(volts)
+            device.battery_ts = time.time()
+        buf = StreamingByteBuffer(on_battery=_on_bat)
         # 连续失败多次之后改用"按地址连"：缓存的 BLEDevice 里带着底层句柄，设备
         # 离线很久再回来时那个句柄经常已经失效；传地址让 bleak 自己重新解析。
         # 盲连没有 BLEDevice 对象，只能按地址连
@@ -757,10 +763,37 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
             fails = 0
             device.last_sample_ts = time.time()
             device.connected = True
+            bat_poll_s = float(os.environ.get('BATTERY_POLL_SEC', '300') or '300')
+            write_uuid = None
+            if bat_poll_s > 0:
+                try:
+                    svcs = getattr(client, 'services', None)
+                    if svcs is not None:
+                        cand_set = {u.lower() for u in DEFAULT_WRITE_CANDIDATES}
+                        for svc in svcs:
+                            for ch in svc.characteristics:
+                                props = set(getattr(ch, 'properties', []) or [])
+                                if ch.uuid.lower() in cand_set and ('write' in props or 'write-without-response' in props):
+                                    write_uuid = ch.uuid
+                                    break
+                            if write_uuid:
+                                break
+                except Exception:
+                    write_uuid = None
+            next_bat_ts = time.monotonic() + 2.0  # 连上 2 秒后先读一次，之后每 5 分钟静默读一次
             stale = False
             released = False
             while not stop_event.is_set() and not disconnected.is_set():
                 await asyncio.sleep(0.1)
+                if write_uuid and bat_poll_s > 0 and time.monotonic() >= next_bat_ts:
+                    next_bat_ts = time.monotonic() + bat_poll_s
+                    try:
+                        await asyncio.wait_for(
+                            client.write_gatt_char(write_uuid, CMD_READ_BATTERY, response=False),
+                            timeout=2.0,
+                        )
+                    except Exception:
+                        pass
                 if roam is not None and roam.should_release(device.label):
                     released = True
                     break
