@@ -76,14 +76,249 @@ def _fmt_duration(secs: float) -> str:
     return f'{secs // 3600}h{(secs % 3600) // 60:02d}m'
 
 
+
+def _win_cycle_camera_usb_port(hwid: str = '', allow_single_fallback: bool = False) -> tuple[bool, str]:
+    """仅重置指定离线摄像头自身所在的单个 USB Hub 端口（IOCTL_USB_HUB_CYCLE_PORT）。
+
+    安全边界：
+    - 仅从已匹配的摄像头符号链接（MI_00）向上追溯其自身 USB Composite Device 的 Port_#N 与父级 Hub；
+    - 绝不调用可能阻塞内核 PnP 锁的 pnputil，绝不触碰网卡/蓝牙（VID_0BDA）或其它在录相机端口；
+    - 注意：普通主板与延长线中继 Hub 不支持切断 +5V VBUS（wHubChar powerSwitchMode=0），
+      因此能自动恢复 USB 链路瞬断/UVC 协议栈卡死，但若相机 SoC 固件彻底死锁仍需物理拔插断 5V 电。
+    """
+    if sys.platform != 'win32':
+        return False, 'non-win32'
+    try:
+        import ctypes
+        import re
+        from ctypes import wintypes
+
+        links = _enum_msmf_video_symlinks() or []
+        if not links:
+            return False, '当前系统未枚举到任何 UVC 摄像头符号链接'
+
+        target_link = None
+        hw = (hwid or '').strip().lower()
+        if hw:
+            for lk in links:
+                if hw in lk.lower():
+                    target_link = lk
+                    break
+        elif allow_single_fallback and len(links) == 1:
+            target_link = links[0]
+
+        if not target_link:
+            return False, '未能唯一锁定目标摄像头符号链接（跳过端口复位以防误伤邻近机位）'
+
+        # Parse "\\?\usb#vid_2bdf&pid_0289&mi_00#6&18e21d43&0&0000#{guid}\global"
+        raw = target_link
+        if raw.startswith('\\\\?\\'):
+            raw = raw[4:]
+        parts = raw.split('#')
+        if len(parts) < 3 or not parts[0].lower().startswith('usb'):
+            return False, f'非 USB UVC 路径: {target_link}'
+        cam_inst = f"{parts[0]}\\{parts[1]}\\{parts[2]}".upper()
+        if 'VID_0BDA' in cam_inst:
+            return False, '安全拦截：跳过无线网卡/蓝牙复合设备 VID_0BDA'
+
+        cfg = ctypes.WinDLL('CfgMgr32.dll', use_last_error=True)
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+
+        devinst = wintypes.DWORD(0)
+        if cfg.CM_Locate_DevNodeW(ctypes.byref(devinst), ctypes.c_wchar_p(cam_inst), 0) != 0:
+            return False, f'CM_Locate_DevNodeW 失败: {cam_inst}'
+
+        # 若是复合设备子接口 (&MI_xx)，向上取其 USB Composite Device 父节点；否则自身即 USB 设备节点
+        usb_node = devinst
+        if '&MI_' in cam_inst:
+            parent_node = wintypes.DWORD(0)
+            if cfg.CM_Get_Parent(ctypes.byref(parent_node), devinst, 0) != 0:
+                return False, f'获取复合父节点失败: {cam_inst}'
+            usb_node = parent_node
+
+        # 读取 CM_DRP_LOCATION_INFORMATION (0x0000000E) -> "Port_#0003.Hub_#0004"
+        reg_type = wintypes.ULONG(0)
+        loc_buf = ctypes.create_unicode_buffer(256)
+        loc_len = wintypes.ULONG(ctypes.sizeof(loc_buf))
+        if cfg.CM_Get_DevNode_Registry_PropertyW(
+            usb_node, 0x0000000E, ctypes.byref(reg_type), loc_buf, ctypes.byref(loc_len), 0
+        ) != 0:
+            return False, '读取 USB 端口 LocationInformation 失败'
+        m_port = re.search(r'Port_#0*(\d+)', loc_buf.value)
+        if not m_port:
+            return False, f'解析端口号失败: {loc_buf.value!r}'
+        port_num = int(m_port.group(1))
+
+        # 再向上一级获取直接父级 USB Hub 实例 ID
+        hub_node = wintypes.DWORD(0)
+        if cfg.CM_Get_Parent(ctypes.byref(hub_node), usb_node, 0) != 0:
+            return False, '获取父级 USB Hub 节点失败'
+        hub_id_buf = ctypes.create_unicode_buffer(256)
+        if cfg.CM_Get_Device_IDW(hub_node, hub_id_buf, 256, 0) != 0:
+            return False, '读取父级 USB Hub ID 失败'
+        hub_inst = hub_id_buf.value
+        if not hub_inst.upper().startswith('USB\\'):
+            return False, f'父节点非标准 USB Hub: {hub_inst}'
+
+        hub_dev_path = '\\\\.\\' + hub_inst.replace('\\', '#') + '#{f18a0e88-c30c-11d0-8815-00a0c906bed8}'
+        h = k32.CreateFileW(hub_dev_path, 0xC0000000, 3, None, 3, 0, None)
+        if h in (-1, 0xFFFFFFFFFFFFFFFF):
+            return False, f'打开 Hub 句柄失败 (err={ctypes.get_last_error()}): {hub_inst}'
+
+        class _USB_CYCLE_PORT_PARAMS(ctypes.Structure):
+            _fields_ = [('ConnectionIndex', wintypes.ULONG), ('StatusReturned', wintypes.ULONG)]
+
+        params = _USB_CYCLE_PORT_PARAMS(port_num, 0)
+        rb = wintypes.DWORD(0)
+        # IOCTL_USB_HUB_CYCLE_PORT = 0x00220444
+        ok = k32.DeviceIoControl(
+            h, 0x00220444, ctypes.byref(params), ctypes.sizeof(params),
+            ctypes.byref(params), ctypes.sizeof(params), ctypes.byref(rb), None
+        )
+        err = ctypes.get_last_error()
+        k32.CloseHandle(h)
+        if not ok:
+            return False, f'IOCTL_USB_HUB_CYCLE_PORT 失败 (err={err}, status={params.StatusReturned})'
+        return True, f'{hub_inst} Port #{port_num}'
+    except Exception as exc:  # noqa: BLE001
+        return False, f'异常: {exc}'
+
+
+def _enum_msmf_video_symlinks() -> list[str] | None:
+    """直接用 ctypes 调用 Windows Media Foundation 的 MFEnumDeviceSources，
+    与 OpenCV CAP_MSMF 底层枚举顺序 100% 一致，零第三方依赖、不碰 WinRT/asyncio。"""
+    if not sys.platform.startswith('win'):
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ('Data1', wintypes.DWORD),
+                ('Data2', wintypes.WORD),
+                ('Data3', wintypes.WORD),
+                ('Data4', ctypes.c_ubyte * 8),
+            ]
+            def __init__(self, d1, d2, d3, *d4):
+                super().__init__(d1, d2, d3, (ctypes.c_ubyte * 8)(*d4))
+
+        mf_source_type = _GUID(0xc60ac5fe, 0x252a, 0x478f, 0xa0, 0xef, 0xbc, 0x8f, 0xa5, 0xf7, 0xca, 0xd3)
+        mf_vidcap_guid = _GUID(0x8ac3587a, 0x4ae7, 0x42d8, 0x99, 0xe0, 0x0a, 0x60, 0x13, 0xee, 0xf9, 0x0f)
+        mf_sym_link    = _GUID(0x58f0aad8, 0x22bf, 0x4f8a, 0xbb, 0x3d, 0xd2, 0xc4, 0x97, 0x8c, 0x6e, 0x2f)
+
+        ole32 = ctypes.windll.ole32
+        mfplat = ctypes.windll.mfplat
+        mf = ctypes.windll.mf
+
+        if mfplat.MFStartup(0x00020070, 0) < 0:
+            return None
+        attrs = ctypes.c_void_p()
+        if mfplat.MFCreateAttributes(ctypes.byref(attrs), 1) != 0 or not attrs.value:
+            return None
+        vt = ctypes.cast(ctypes.cast(attrs, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        set_guid = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(_GUID))(vt[24])
+        attr_release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vt[2])
+        if set_guid(attrs, ctypes.byref(mf_source_type), ctypes.byref(mf_vidcap_guid)) != 0:
+            attr_release(attrs)
+            return None
+
+        pp_devs = ctypes.POINTER(ctypes.c_void_p)()
+        count = wintypes.UINT(0)
+        hr = mf.MFEnumDeviceSources(attrs, ctypes.byref(pp_devs), ctypes.byref(count))
+        attr_release(attrs)
+        if hr != 0:
+            return None
+
+        out: list[str] = []
+        for i in range(count.value):
+            dev = pp_devs[i]
+            dvt = ctypes.cast(ctypes.cast(dev, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+            get_str = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_GUID),
+                ctypes.POINTER(ctypes.c_wchar_p), ctypes.POINTER(wintypes.UINT)
+            )(dvt[13])
+            dev_release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(dvt[2])
+            s = ctypes.c_wchar_p()
+            cch = wintypes.UINT(0)
+            if get_str(dev, ctypes.byref(mf_sym_link), ctypes.byref(s), ctypes.byref(cch)) == 0 and s.value:
+                out.append(s.value)
+                ole32.CoTaskMemFree(s)
+            else:
+                out.append('')
+            dev_release(dev)
+        if pp_devs:
+            ole32.CoTaskMemFree(pp_devs)
+        return out
+    except Exception:
+        return None
+
+
+def _resolve_win_camera_index(hwid: str) -> tuple[int | None, bool]:
+    """在 Windows 上按硬件实例子串（如 '18e21d43'）动态反查当前 MSMF 视频设备序号。"""
+    if not hwid or not sys.platform.startswith('win'):
+        return None, False
+    links = _enum_msmf_video_symlinks()
+    if links is None:
+        return None, False
+    needle = hwid.strip().lower()
+    for idx, dev_id in enumerate(links):
+        if needle in dev_id.lower():
+            return idx, True
+    return None, True
+
+
+def _plan_win_camera_indices(specs: list[tuple[str, int, str]], links: list[str] | None) -> list[tuple[int | None, str]]:
+    """多路摄像头启动时统一分配 MSMF 序号：
+    specs = [(label, fallback_idx, hwid), ...]
+    返回 [(chosen_idx_or_None, reason), ...]
+      - 第一轮：有 hwid 且能匹配到当前系统设备的，严格按 hwid 精确绑定（绝不串房间）；
+      - 第二轮：hwid 没找到（比如现场换了 USB 口导致 Windows 重新分配了实例 ID），
+        从尚未被其它路占用的剩余设备里自动接管一个，避免摄像头明明是好的却一直红屏；
+        若已没有剩余设备，则返回 None（确实拔掉了，不去抢别的房间）。
+    """
+    n = len(specs)
+    if links is None:
+        return [(idx, 'fallback') for _, idx, _ in specs]
+    results: list[tuple[int | None, str]] = [(None, 'missing') for _ in range(n)]
+    used: set[int] = set()
+
+    # Pass 1: exact hwid match
+    for i, (_lbl, _idx, hwid) in enumerate(specs):
+        hw = (hwid or '').strip().lower()
+        if not hw:
+            continue
+        for dev_idx, dev_id in enumerate(links):
+            if dev_idx in used:
+                continue
+            if hw in dev_id.lower():
+                results[i] = (dev_idx, 'hwid')
+                used.add(dev_idx)
+                break
+
+    # Pass 2: cameras without hwid or whose hwid vanished (port swap) claim remaining unclaimed devices
+    for i, (_lbl, fallback_idx, hwid) in enumerate(specs):
+        if results[i][0] is not None:
+            continue
+        avail = [dev_idx for dev_idx in range(len(links)) if dev_idx not in used]
+        if not avail:
+            continue
+        pick = fallback_idx if fallback_idx in avail else avail[0]
+        results[i] = (pick, 'reassigned' if (hwid or '').strip() else 'fallback')
+        used.add(pick)
+    return results
+
+
 class CameraStream:
     """一路摄像头的独立状态：VideoCapture、视频写入、fps 统计。"""
 
     def __init__(self, index: int, label: str, width: int, height: int, target_fps: int,
                  backend: str = 'auto', fourcc: str = 'MJPG', autofocus=None, auto_wb=None,
                  capture_width: int = 0, capture_height: int = 0, show_settings_dialog: bool = False,
-                 rotate: int = 0):
+                 rotate: int = 0, hwid: str = '', pre_resolved: tuple[int | None, str] | None = None):
         self.index = index
+        self.hwid = (hwid or '').strip()
+        self._peers: list = []
         self.label = label
         # 画面旋转角（0/90/180/270）。吊在天花板上那路是倒着装的，不转过来人看着
         # 别扭，标注时判断方向（狗往哪边走、爪子往哪儿挠）更容易出错。
@@ -102,38 +337,91 @@ class CameraStream:
         self._open_kwargs = dict(index=index, width=capture_width or width, height=capture_height or height,
                                  fps=target_fps, backend=backend, fourcc=fourcc, autofocus=autofocus,
                                  auto_wb=auto_wb, show_settings_dialog=False)
-        # 重连时换 DSHOW：Windows 上默认后端是 MSMF，设备被拔掉后它的异步读取回调
-        # 会在 VideoCapture 释放之后才回来，OpenCV 原生层直接段错误（整个进程没了，
-        # 其它几路和 IMU 一起陪葬）。DSHOW 是同步拉流的，没这个问题。只在重连时换，
-        # 正常录制仍用 MSMF（实测 MSMF 的 fps 更准）
+        # 重连保持与启动同一后端（Windows 默认 MSMF）：
+        # 实测同一台机器上 3 个同型号 UVC 摄像头在 MSMF 与 DSHOW 下的枚举序号不一致
+        # （例如 MSMF 的 index=2 对应 cam5，而 DSHOW 的 index=2 对应已在录制的 cam6），
+        # 切 DSHOW 既会因撞上在用设备永远重连失败，也会把房间号录串。
+        # 段错误风险已由"仅在 _reader 线程自身退出并 release 旧 cap（_reader_dead）后才重开"规避。
         self._retry_kwargs = dict(self._open_kwargs)
-        if sys.platform.startswith('win') and backend in ('auto', 'msmf'):
-            self._retry_kwargs['backend'] = 'dshow'
-        # 开之前先报一声，而且立刻刷出去。
-        # open_camera 走的是 OpenCV 的原生后端（Windows 上是 MSMF/DSHOW），
-        # 那一层崩了是 Segmentation fault——没有 Python 异常、没有 traceback，
-        # 进程直接没。这种时候终端上最后一行输出就是唯一的线索，所以必须在
-        # 调用之前打、而且 flush，不然缓冲区里的字跟着进程一起消失，
-        # 只能看到"打开了两路然后 Segmentation fault"，猜不出死在哪一路。
-        print(f'{label}: 正在打开（设备 {index}，{self._open_kwargs["width"]}x'
-              f'{self._open_kwargs["height"]} {backend}）...', flush=True)
-        self.cap = open_camera(**{**self._open_kwargs, 'show_settings_dialog': show_settings_dialog})
-        opened = self.cap.isOpened()
-        if not opened and self._retry_kwargs != self._open_kwargs:
-            # 启动时先自己换一次后端。Windows 上有的设备 MSMF 按序号根本打不开
-            # （"backend is generally available but can't be used to capture by
-            # index"），DSHOW 却能开；这一路不该因为后端不合就把整个录制卡住。
-            print(f'{label}: 设备 {index} 用 {backend} 打不开，换 {self._retry_kwargs["backend"]} 再试...',
-                  flush=True)
-            try:
-                self.cap.release()
-            except Exception:  # noqa: BLE001
-                pass
-            self.cap = open_camera(**self._retry_kwargs)
+        self._reconnect_lock = threading.Lock()
+        self._reconnect_thread: threading.Thread | None = None
+        self._reconnect_result = None
+        self._reconnect_attempts = 0
+        self._usb_cycled_warned = False
+        self._closed = False
+        self.last_frame = None
+        open_idx = index
+        hwid_missing = False
+        if pre_resolved is not None:
+            r_idx, r_why = pre_resolved
+            if r_idx is None:
+                hwid_missing = True
+                print(f'{label}: 未找到硬件 ID {self.hwid!r}，且当前没有多余未占用摄像头（等待插回/重连）', flush=True)
+            else:
+                if r_why == 'reassigned':
+                    print(f'⚠ {label}: 硬件 ID {self.hwid!r} 未找到（可能换了 USB 口），已自动接管剩余未占用设备序号 {r_idx}（若与隔壁房间反了请在看板点「画面对换」）',
+                          flush=True)
+                elif r_why == 'hwid' and r_idx != index:
+                    print(f'{label}: 按硬件 ID {self.hwid!r} 自动修正设备序号 {index} → {r_idx}（防串房间）',
+                          flush=True)
+                open_idx = r_idx
+                self.index = r_idx
+                self._open_kwargs['index'] = r_idx
+                self._retry_kwargs['index'] = r_idx
+        elif self.hwid:
+            resolved_idx, supported = _resolve_win_camera_index(self.hwid)
+            if supported:
+                if resolved_idx is None:
+                    hwid_missing = True
+                    print(f'{label}: 未在系统中找到硬件 ID 含 {self.hwid!r} 的摄像头（不误开其它序号）', flush=True)
+                else:
+                    if resolved_idx != index:
+                        print(f'{label}: 按硬件 ID {self.hwid!r} 自动修正设备序号 {index} → {resolved_idx}（防串房间）',
+                              flush=True)
+                    open_idx = resolved_idx
+                    self.index = resolved_idx
+                    self._open_kwargs['index'] = resolved_idx
+                    self._retry_kwargs['index'] = resolved_idx
+        if hwid_missing:
+            self.cap = cv2.VideoCapture()
+            opened = False
+        else:
+            # 开之前先报一声，而且立刻刷出去。
+            print(f'{label}: 正在打开（设备 {open_idx}，{self._open_kwargs["width"]}x'
+                  f'{self._open_kwargs["height"]} {backend}）...', flush=True)
+            self.cap = open_camera(**{**self._open_kwargs, 'show_settings_dialog': show_settings_dialog})
             opened = self.cap.isOpened()
+        primed_frame = None
         if opened:
             self._after_open()
-        else:
+            # 启动时先试读几帧把该路 MJPG 流真正锁定下来，再开下一路摄像头，
+            # 避免 3 路同时处于未出帧的半初始化状态争抢 FrameServer / USB 带宽
+            for _ in range(5):
+                ret, fr = self.cap.read()
+                if ret and fr is not None:
+                    primed_frame = fr
+                    break
+                time.sleep(0.05)
+            if primed_frame is None:
+                print(f'{label}: 首次打开未读到帧，释放后隔 0.6s 重试一次...', flush=True)
+                try:
+                    self.cap.release()
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.6)
+                self.cap = open_camera(**self._open_kwargs)
+                opened = self.cap.isOpened()
+                if opened:
+                    self._after_open()
+                    for _ in range(5):
+                        ret, fr = self.cap.read()
+                        if ret and fr is not None:
+                            primed_frame = fr
+                            break
+                        time.sleep(0.05)
+                    if primed_frame is None:
+                        opened = False
+        if not opened:
             try:
                 self.cap.release()
             except Exception:  # noqa: BLE001
@@ -158,7 +446,12 @@ class CameraStream:
         # 可能一断就是一天，每 5s 反复 open_camera 一整天既白耗 CPU，Windows 上还
         # 可能把摄像头驱动栈折腾出问题；连上一次就重置回 5s
         self.retry_interval = self.RETRY_MIN_INTERVAL
-        self.last_frame = None
+        if primed_frame is not None:
+            if self.need_resize:
+                primed_frame = cv2.resize(primed_frame, (self.actual_w, self.actual_h))
+            if self._rot_code is not None:
+                primed_frame = cv2.rotate(primed_frame, self._rot_code)
+            self.last_frame = primed_frame
         self.dropped_ticks = 0  # 这一段里写了多少个占位帧，结束时汇报
         self.last_down_report = 0.0
         # 主循环是否已经进入"后台读取线程"阶段。预热阶段还要在主线程同步量 fps，
@@ -172,7 +465,7 @@ class CameraStream:
             print(f'  （先录其它路；确认设备存在：设备管理器 → 照相机，或先只开前几路 CAMS="0 1"）',
                   flush=True)
 
-    FAIL_STREAK_TO_DOWN = 3
+    FAIL_STREAK_TO_DOWN = 50    # 仅同步预热阶段使用（~2s）；起后台读取线程后统一以 DOWN_AFTER_SEC 为准
     DOWN_AFTER_SEC = 5.0        # 读取线程连续这么多秒抓不到帧就退出，交给主线程重连
     RETRY_MIN_INTERVAL = 5.0
     RETRY_MAX_INTERVAL = 60.0
@@ -207,15 +500,18 @@ class CameraStream:
         时回调还在飞，释放后回调写进已释放的内存，整个进程直接没。
         """
         self._reader_started = True
-        if not self.cap.isOpened():
-            # 启动时就没打开：不起线程（它只会在死句柄上空转、5s 后判定断联）。
-            # 主循环的 read_resilient 在 down 分支里重连，连上后自己起线程
+        if self.down or not self.cap.isOpened():
+            # 启动或预热期已断联：确保释放坏句柄、不起线程，交由主循环后台重连
+            try:
+                self.cap.release()
+            except Exception:  # noqa: BLE001
+                pass
             self._reader = None
             self._latest = (False, None)
             self._reader_dead = threading.Event()
             self._reader_dead.set()
             return
-        self._latest = (False, None)
+        self._latest = (True, self.last_frame) if self.last_frame is not None else (False, None)
         self._latest_lock = threading.Lock()
         self._reader_stop = threading.Event()
         # 读取线程自己退出了（连续抓不到帧 / 被要求停），主线程据此判定断联并重连。
@@ -274,10 +570,12 @@ class CameraStream:
                     elif now - fail_since >= self.DOWN_AFTER_SEC:
                         print(f'{self.label}: 连续 {now - fail_since:.0f}s 抓不到帧，读取线程退出，'
                               f'改由主线程重连', flush=True)
+                        with self._latest_lock:
+                            self._latest = (False, None)
                         break
-                    with self._latest_lock:
-                        self._latest = (False, None)
-                    time.sleep(0.05)
+                    # 偶发丢 1~2 帧时保留上一帧，不要立刻把 _latest 清成 False，
+                    # 避免主循环 3 个 tick（120ms）就误判掉线把正常摄像头锁死
+                    time.sleep(0.02)
                     continue
                 fail_since = None
                 if not self._want.is_set():
@@ -325,52 +623,174 @@ class CameraStream:
             cv2.putText(frame, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 1.0, (80, 80, 255), 2, cv2.LINE_AA)
         return frame
 
+    def _reconnect_worker(self, kwargs: dict):
+        cap = None
+        try:
+            if self.hwid:
+                links = _enum_msmf_video_symlinks()
+                if links is not None:
+                    needle = self.hwid.strip().lower()
+                    matched = next((i for i, d in enumerate(links) if needle in d.lower()), None)
+                    if matched is None:
+                        # 换了 USB 口导致旧 ID 找不到：自动接管未被其它在线摄像头占用的剩余设备
+                        busy = {p.index for p in self._peers if p is not self and not p.down}
+                        avail = [i for i in range(len(links)) if i not in busy]
+                        if not avail:
+                            return
+                        matched = kwargs.get('index') if kwargs.get('index') in avail else avail[0]
+                        print(f'⚠ {self.label}: 重连时硬件 ID {self.hwid!r} 未找到（可能换了 USB 口），'
+                              f'自动接管剩余未占用设备序号 {matched}', flush=True)
+                    elif matched != kwargs.get('index'):
+                        print(f'{self.label}: 重连按硬件 ID {self.hwid!r} 更新设备序号 {kwargs.get("index")} → {matched}',
+                              flush=True)
+                    kwargs = dict(kwargs, index=matched)
+                    self.index = matched
+                    self._open_kwargs['index'] = matched
+                    self._retry_kwargs['index'] = matched
+            def _open_and_grab(kw: dict):
+                c = open_camera(**kw)
+                if not c.isOpened():
+                    try:
+                        c.release()
+                    except Exception:
+                        pass
+                    return None, None
+                ff = None
+                for _ in range(8):
+                    if self._closed:
+                        break
+                    ret, fr = c.read()
+                    if ret and fr is not None:
+                        ff = fr
+                        break
+                    time.sleep(0.08)
+                if ff is None or self._closed:
+                    try:
+                        c.release()
+                    except Exception:
+                        pass
+                    return None, None
+                return c, ff
+
+            cap, first_frame = _open_and_grab(kwargs)
+            if first_frame is None and not self._closed and not self.hwid:
+                # 未绑定 hwid 且原 index 打不开（例如 USB 瞬断重枚举后序号漂移）：自动尝试未被其它在线相机占用的空闲 MSMF 设备
+                links = _enum_msmf_video_symlinks()
+                if links:
+                    busy = {p.index for p in self._peers if p is not self and not p.down}
+                    for cand_idx in range(len(links)):
+                        if cand_idx == kwargs.get('index') or cand_idx in busy or self._closed:
+                            continue
+                        alt_kw = dict(kwargs, index=cand_idx)
+                        c_alt, ff_alt = _open_and_grab(alt_kw)
+                        if ff_alt is not None:
+                            print(f'⚠ {self.label}: 原序号 {kwargs.get("index")} 无响应，已自动接管重枚举后的空闲相机序号 {cand_idx}', flush=True)
+                            cap, first_frame = c_alt, ff_alt
+                            self.index = cand_idx
+                            self._open_kwargs['index'] = cand_idx
+                            self._retry_kwargs['index'] = cand_idx
+                            break
+            if first_frame is None and not self._closed:
+                self._reconnect_attempts += 1
+                # 第 3 次与第 12 次重连失败时，自动对该路摄像头所属单个 USB Hub 端口执行一次总线软插拔复位（上限 2 次防死循环）
+                if self._reconnect_attempts in (3, 12) and sys.platform == 'win32':
+                    only_one = (len(self._peers) <= 1)
+                    cyc_ok, cyc_msg = _win_cycle_camera_usb_port(self.hwid, allow_single_fallback=only_one)
+                    if cyc_ok:
+                        print(f'🔄 {self.label}: 连续 {self._reconnect_attempts} 次重连无帧，已自动软复位所属 USB 端口 ({cyc_msg})，等待 3.5s 重试打开...', flush=True)
+                        time.sleep(3.5)
+                        if not self._closed:
+                            cap, first_frame = _open_and_grab(kwargs)
+                            if first_frame is None and not self._closed and not self._usb_cycled_warned:
+                                self._usb_cycled_warned = True
+                                print(f'⚠ {self.label}: USB 端口软复位 ({cyc_msg}) 后系统仍可识别相机但无视频流返回——相机内部固件死锁且 USB 口无断 5V 供电能力，需现场拔插该相机 USB 线 5 秒断电重启！', flush=True)
+            if first_frame is None or self._closed:
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+            with self._reconnect_lock:
+                if self._closed:
+                    try:
+                        cap.release()
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    self._reconnect_result = (cap, first_frame)
+        except Exception as e:  # noqa: BLE001 驱动层什么异常都可能抛，重连失败就下次再试
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:  # noqa: BLE001
+                    pass
+            print(f'{self.label} 重连异常: {e}', flush=True)
+
     def _try_reconnect(self, now: float) -> bool:
+        with self._reconnect_lock:
+            res = self._reconnect_result
+            self._reconnect_result = None
+        if res is not None:
+            cap, first_frame = res
+            self.cap = cap
+            self._after_open()
+            if first_frame is not None:
+                if self.need_resize:
+                    first_frame = cv2.resize(first_frame, (self.actual_w, self.actual_h))
+                if self._rot_code is not None:
+                    first_frame = cv2.rotate(first_frame, self._rot_code)
+                self.last_frame = first_frame
+            print(f'{self.label} 已重新连上（断了 {_fmt_duration(self.down_seconds(now))}）', flush=True)
+            self.down = False
+            self.fail_streak = 0
+            self._reconnect_attempts = 0
+            self._usb_cycled_warned = False
+            self.down_since = None
+            self.retry_interval = self.RETRY_MIN_INTERVAL
+            if self._reader_started:
+                self.start_reader()
+            return True
+
         if now - self.last_down_report >= self.DOWN_REPORT_INTERVAL:
             self.last_down_report = now
+            reader = getattr(self, '_reader', None)
+            stuck = reader is not None and not self._reader_dead.is_set()
+            extra = '（等待旧驱动读取句柄退出）' if stuck else f'（间隔 {self.retry_interval:.0f}s）'
             print(f'!! {self.label} 已断联 {_fmt_duration(self.down_seconds(now))}，仍在尝试重连'
-                  f'（间隔 {self.retry_interval:.0f}s）——如果是线松了需要人去插回去')
+                  f'{extra}——如果是线松了需要人去插回去', flush=True)
+
+        if self._reconnect_thread is not None and self._reconnect_thread.is_alive():
+            return False
         if now < self.next_retry:
             return False
-        # 旧 cap 必须已经完全退出（读取线程自己 release 完）才能开新的。否则旧后端的
-        # 回调还在飞，新开同一台设备会把驱动栈一起搞坏
+        # 旧 cap 必须已经完全退出（读取线程自己 release 完）才能开新的
         if getattr(self, '_reader', None) is not None and not self._reader_dead.is_set():
+            self._reader_stop.set()
             return False
         self.next_retry = now + self.retry_interval
         self.retry_interval = min(self.retry_interval * 2, self.RETRY_MAX_INTERVAL)
-        try:
-            cap = open_camera(**self._retry_kwargs)
-            ok = cap.isOpened()
-            if ok:
-                ret, _ = cap.read()
-                ok = bool(ret)
-            if not ok:
-                cap.release()
-                return False
-        except Exception as e:  # noqa: BLE001 驱动层什么异常都可能抛，重连失败就下次再试
-            print(f'{self.label} 重连异常: {e}')
-            return False
-        # 走到这里读取线程已经退出了，没有别人还拿着 self.cap
-        self.cap = cap
-        self._after_open()
-        print(f'{self.label} 已重新连上（断了 {_fmt_duration(self.down_seconds(now))}）', flush=True)
-        self.down = False
-        self.fail_streak = 0
-        self.down_since = None
-        self.retry_interval = self.RETRY_MIN_INTERVAL
-        if self._reader_started:
-            # 换新 cap、起新读取线程。启动时就没打开的那一路 _reader 一直是 None，
-            # 这里也要起来——不然画面回来了还是没人读
-            self.start_reader()
-        return True
+        self._reconnect_thread = threading.Thread(
+            target=self._reconnect_worker, args=(dict(self._retry_kwargs),), daemon=True
+        )
+        self._reconnect_thread.start()
+        return False
 
     def _enter_down(self, now: float, reason: str):
-        """判定这一路断联。**不在这里 release**：cap 归读取线程独占，由它自己收尾。"""
+        """判定这一路断联。若尚无读取线程则立即释放 cap；若有读取线程则通知其退出并自行释放。"""
         self.down = True
         self.down_since = now
         self.retry_interval = self.RETRY_MIN_INTERVAL
         self.next_retry = now + self.retry_interval
         self.last_down_report = now
+        reader = getattr(self, '_reader', None)
+        if reader is None:
+            try:
+                self.cap.release()
+            except Exception:  # noqa: BLE001
+                pass
+        elif not self._reader_dead.is_set():
+            self._reader_stop.set()
         print(f'{self.label} {reason}，其它摄像头/IMU 继续录，'
               f'这一路写占位帧并尝试重连（{self.RETRY_MIN_INTERVAL:.0f}s 起指数退避到 '
               f'{self.RETRY_MAX_INTERVAL:.0f}s）', flush=True)
@@ -378,22 +798,19 @@ class CameraStream:
     def read_resilient(self, now: float):
         """主循环用这个：永远返回一帧（真实帧或占位帧）+ 这帧是不是真的。
         掉线了就走重连逻辑，不抛异常、不让调用方停。"""
-        # 读取线程自己退了（连续抓不到帧）：这一路算断联。比按 tick 计失败更准，
-        # 也不会出现"主循环还在读一个已经死掉的 cap"
-        if (not self.down and getattr(self, '_reader', None) is not None
-                and self._reader_dead.is_set()):
+        reader = getattr(self, '_reader', None)
+        # 读取线程自己退了（连续 DOWN_AFTER_SEC 秒抓不到帧）：这一路算断联
+        if not self.down and reader is not None and self._reader_dead.is_set():
             self._enter_down(now, f'读取线程连续 {self.DOWN_AFTER_SEC:.0f}s 抓不到帧')
 
         if self.down:
             if self._try_reconnect(now):
+                if self.last_frame is not None:
+                    return self.last_frame, True
                 ret, frame = self.read()
                 if ret:
                     self.last_frame = frame
                     return frame, True
-                # 刚 open 完第一帧还没到（后台线程要 grab + retrieve 一下）。
-                # **这一 tick 先占位，但不要重新置 down**——否则下一 tick 又走
-                # 重连分支，而这时线程已经活着、不会再重开，"断联"画面就永远
-                # 停在那儿了。保持 down=False，下一 tick 走正常读取就恢复了
             self.dropped_ticks += 1
             return self._placeholder(now), False
 
@@ -403,11 +820,14 @@ class CameraStream:
             self.last_frame = frame
             return frame, True
 
-        self.fail_streak += 1
-        if self.fail_streak >= self.FAIL_STREAK_TO_DOWN:
-            self._enter_down(now, f'连续 {self.fail_streak} 次读取失败')
+        # 只有未起后台读取线程（同步预热阶段）才用 fail_streak 判掉线；
+        # 后台读取线程已启动时，统一由 _reader_loop 连续 DOWN_AFTER_SEC 抓不到帧来判掉线，
+        # 彻底杜绝"偶发丢 1 帧 → 主线程 3 tick 置 down 但不关 reader → 假死数小时"的自锁 Bug。
+        if reader is None:
+            self.fail_streak += 1
+            if self.fail_streak >= self.FAIL_STREAK_TO_DOWN:
+                self._enter_down(now, f'预热连续 {self.fail_streak} 次读取失败')
         self.dropped_ticks += 1
-        # 还没判定掉线的那一两帧，用上一帧顶一下比黑帧自然
         if self.last_frame is not None:
             return self.last_frame, False
         return self._placeholder(now), False
@@ -425,6 +845,15 @@ class CameraStream:
             self.video_writer = None
 
     def release(self):
+        self._closed = True
+        with self._reconnect_lock:
+            res = self._reconnect_result
+            self._reconnect_result = None
+        if res is not None:
+            try:
+                res[0].release()
+            except Exception:  # noqa: BLE001
+                pass
         reader = getattr(self, '_reader', None)
         # 读取线程若还活着（stop_reader 已警告过），主线程就不要碰 cap：
         # Windows MSMF 上跨线程释放正在 grab 的句柄会段错误
@@ -1553,6 +1982,9 @@ def main():
                          '2026_9_9 里混着两个场地的东西，想确认某个场地今天录全了没有只能自己'
                          '按 imu 号挑。本地目录带上后缀之后，NAS 那边直接照搬同名目录，'
                          '少一处拼接就少一处能拼错的地方。只认 A-Z a-z 0-9 _ -。')
+    ap.add_argument('--camera-hwid', action='append', default=[], metavar='camN:硬件ID子串',
+                    help='按 Windows USB 硬件实例子串绑定摄像头（如 --camera-hwid cam4:7&18e21d43），'
+                         '解决同型号多路 UVC 摄像头掉线重新枚举后 Windows 动态序号 0/1/2 漂移导致录串房间的问题。')
     ap.add_argument('--rotate', action='append', default=[], metavar='camN:角度',
                     help='把某一路画面转过来，比如 --rotate cam7:180。角度只认 0/90/180/270。\n'
                          '天花板上倒装的摄像头需要这个：不转的话画面是反的，标注时判断方向'
@@ -1668,6 +2100,22 @@ def main():
               f'（{", ".join(sorted(cam_labels, key=lambda x: int(x[3:])))}）')
         sys.exit(1)
 
+    hwid_of: dict[str, str] = {}
+    for spec in args.camera_hwid:
+        label, _, hw = spec.partition(':')
+        label, hw = label.strip(), hw.strip()
+        if not re.fullmatch(r'cam\d+', label) or not hw:
+            print(f'--camera-hwid 应该长这样：cam4:7&18e21d43，收到: {spec!r}')
+            sys.exit(1)
+        hwid_of[label] = hw
+    bad_hw = sorted(set(hwid_of) - cam_labels)
+    if bad_hw:
+        print(f'--camera-hwid 里这些摄像头不存在: {", ".join(bad_hw)}')
+        sys.exit(1)
+
+    _specs = [(cam_label, cam_idx, hwid_of.get(cam_label, ''))
+              for cam_idx, cam_label in zip(args.camera, cam_label_list)]
+    _planned = _plan_win_camera_indices(_specs, _enum_msmf_video_symlinks() if hwid_of else None)
     cameras = [
         # 某一路打不开不再退出（CameraStream 自己进"断联"状态、写占位帧并重连）
         CameraStream(cam_idx, cam_label, args.width, args.height, args.cam_fps,
@@ -1675,9 +2123,13 @@ def main():
                      autofocus=autofocus, auto_wb=auto_wb,
                      capture_width=args.capture_width, capture_height=args.capture_height,
                      show_settings_dialog=args.show_settings_dialog,
-                     rotate=rotate_of.get(cam_label, 0))
-        for cam_idx, cam_label in zip(args.camera, cam_label_list)
+                     rotate=rotate_of.get(cam_label, 0),
+                     hwid=hwid_of.get(cam_label, ''),
+                     pre_resolved=pre_res if hwid_of else None)
+        for (cam_idx, cam_label), pre_res in zip(zip(args.camera, cam_label_list), _planned)
     ]
+    for _c in cameras:
+        _c._peers = cameras
 
     t = None
     if devices or cameras:
