@@ -531,6 +531,18 @@ def _ble_self_heal_enabled() -> bool:
     return socket.gethostname().upper() == "DESKTOP-82JAHLP"
 
 
+async def _wait_bounded(coro, timeout_s: float):
+    """硬超时 await：即使 Windows WinRT IAsyncOperation 拒绝响应 cancel，也绝不永久挂死协程或互斥锁。"""
+    task = asyncio.create_task(coro)
+    done, _ = await asyncio.wait((task,), timeout=timeout_s)
+    if done:
+        return task.result()
+    task.cancel()
+    task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+    await asyncio.wait((task,), timeout=0.5)
+    raise asyncio.TimeoutError()
+
+
 async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_max_backoff: float = 300.0, roam=None):
     """
     自动重连：BLE 信号太差（比如项圈被狗压在身下）会导致连接被判定为真正
@@ -731,7 +743,7 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
             async with scanner.connect_lock:
                 if stop_event.is_set() or (roam is not None and not roam.should_connect(device.label)):
                     continue
-                await asyncio.wait_for(client.connect(), timeout=CONNECT_TIMEOUT_S)
+                await _wait_bounded(client.connect(), CONNECT_TIMEOUT_S)
                 if ble_device is None:
                     print(f'[{device.label}] 盲连成功: {target}（这台设备其实在，'
                           f'只是广播没上报到本机——陈旧的蓝牙栈状态）')
@@ -746,9 +758,9 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
                 subscribed = None
                 for uuid in DEFAULT_NOTIFY_CANDIDATES:
                     try:
-                        await asyncio.wait_for(
+                        await _wait_bounded(
                             client.start_notify(uuid, lambda s, d: on_data(s, d, buf)),
-                            timeout=SUBSCRIBE_TIMEOUT_S,
+                            SUBSCRIBE_TIMEOUT_S,
                         )
                         subscribed = uuid
                         break
@@ -826,6 +838,19 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
                 await scanner.restart(f'{device.label} 广播收得到但连不上')
             await _wait_and_backoff(has_adv=not blind)
             continue
+        except asyncio.CancelledError:
+            timed_out = True
+            if stop_event.is_set():
+                break
+            device.connected = False
+            fails += 1
+            if ble_device is not None:
+                scanner.evict(ble_device.address)
+            print(f'[{device.label}] WinRT 连接操作被底层取消（第 {fails} 次），{backoff:.0f}秒后重试...')
+            if fails == FAILS_BEFORE_RESCAN and not scanner.data_flowing():
+                await scanner.restart(f'{device.label} 广播收得到但连接被取消')
+            await _wait_and_backoff(has_adv=not blind)
+            continue
         except Exception as e:
             if stop_event.is_set():
                 break
@@ -841,8 +866,8 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
         finally:
             device.connected = False
             try:
-                await asyncio.wait_for(client.disconnect(), timeout=5.0)
-            except Exception:
+                await _wait_bounded(client.disconnect(), 4.0)
+            except BaseException:
                 pass
             if self_heal:
                 del client
@@ -1098,12 +1123,25 @@ def ble_thread_main(devices: list[ImuDevice], scan_timeout: float, reconnect_max
         except Exception as _e:
             print(f'[漫游调度] 加载失败（已忽略，继续本地独立模式）: {_e}')
         try:
+            async def _supervise(lbl: str, make_coro):
+                while not stop_event.is_set():
+                    try:
+                        await make_coro()
+                        if stop_event.is_set():
+                            return
+                        print(f'[{lbl}] 采集协程意外退出，3秒后自动重新拉起...', flush=True)
+                    except BaseException as exc:
+                        if stop_event.is_set() or isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                            return
+                        print(f'[{lbl}] 采集协程异常中断 ({type(exc).__name__}: {exc})，3秒后自动恢复...', flush=True)
+                    await asyncio.sleep(3.0)
+
             labeled_tasks = []
             for d in devices:
                 if d.dev_type == 'wit':
-                    labeled_tasks.append((d.label, run_wit_device(d, scanner, reconnect_max_backoff, roam=roam)))
+                    labeled_tasks.append((d.label, _supervise(d.label, lambda _d=d: run_wit_device(_d, scanner, reconnect_max_backoff, roam=roam))))
                 else:
-                    labeled_tasks.append((d.label, run_hicc_device(d, scan_timeout, reconnect_max_backoff)))
+                    labeled_tasks.append((d.label, _supervise(d.label, lambda _d=d: run_hicc_device(_d, scan_timeout, reconnect_max_backoff))))
             # return_exceptions=True：某一个设备的协程如果出了没兜住的异常，
             # 只让那一个设备停止工作（后续一直显示 MISSING），不会连累其它设备/
             # 把整个录制程序都跟着终止——默认行为是只要有一个任务抛异常，
