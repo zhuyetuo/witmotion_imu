@@ -521,14 +521,14 @@ def should_blind_connect(since_blind_s: float, have_mac: bool,
 
 
 def _ble_self_heal_enabled() -> bool:
-    """单设备 WinRT 句柄自愈灰度开关：默认仅在影棚主机 DESKTOP-82JAHLP 启用，
-    狗场主机保持原逻辑不变；也可通过环境变量 BLE_SELF_HEAL=1/0 显式开关。"""
+    """单设备 WinRT 句柄自愈开关：在所有 Windows 采集机默认启用（禁用陈旧 GATT 缓存 + 地址/句柄交替重连 + 显式 GC），
+    可通过环境变量 BLE_SELF_HEAL=0 显式关闭。"""
     v = os.environ.get("BLE_SELF_HEAL", "").strip()
     if v in ("1", "true", "True"):
         return True
     if v in ("0", "false", "False"):
         return False
-    return socket.gethostname().upper() == "DESKTOP-82JAHLP"
+    return sys.platform == "win32"
 
 
 async def _wait_bounded(coro, timeout_s: float):
@@ -800,11 +800,11 @@ async def run_wit_device(device: ImuDevice, scanner: SharedScanner, reconnect_ma
                 if write_uuid and bat_poll_s > 0 and time.monotonic() >= next_bat_ts:
                     next_bat_ts = time.monotonic() + bat_poll_s
                     try:
-                        await asyncio.wait_for(
+                        await _wait_bounded(
                             client.write_gatt_char(write_uuid, CMD_READ_BATTERY, response=False),
-                            timeout=2.0,
+                            2.0,
                         )
-                    except Exception:
+                    except BaseException:
                         pass
                 if roam is not None and roam.should_release(device.label):
                     released = True
