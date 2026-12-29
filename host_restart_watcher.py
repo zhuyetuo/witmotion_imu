@@ -393,7 +393,7 @@ def _handle_restart(cid: str, req_path: Path, data: dict) -> None:
         time.sleep(2.0)
 
         # 自动同步最新核心采集 Python 脚本（不含正在运行可能锁定的 .sh），彻底杜绝各采集机脚本版本漂移
-        data["message"] = "正在同步最新采集脚本与复位相机 USB 端口..."
+        data["message"] = "正在同步最新采集脚本..."
         _write_json(req_path, data)
         try:
             src_dir = Path("/home/toky/witmotion_imu")
@@ -403,10 +403,13 @@ def _handle_restart(cid: str, req_path: Path, data: dict) -> None:
                     "imu_camera_sync_multicam.py",
                     "imu_camera_sync_multi.py",
                     "imu_camera_sync.py",
+                    "ble_utils.py",
+                    "bt_adapter_reset.py",
                     "wit_parse.py",
                     "roam_client.py",
                     "preview_wall.py",
                     "launch_record.ps1",
+                    "install_wifi_guard.ps1",
                 )
                 if (src_dir / fn).exists()
             ]
@@ -420,23 +423,26 @@ def _handle_restart(cid: str, req_path: Path, data: dict) -> None:
         except Exception as sync_exc:
             _log(f"{cid}: auto-sync scripts warning: {sync_exc}")
 
-        # 对当前该采集机所有枚举到的 USB UVC 摄像头执行一次安全非阻塞的端口总线复位（IOCTL_USB_HUB_CYCLE_PORT）
-        wd = cfg["workdir"]
-        py_usb = (
-            f"import sys; sys.path.insert(0, r'{wd}'); "
-            "import imu_camera_sync_multicam as m; "
-            "links = m._enum_msmf_video_symlinks() or []; "
-            "res = [m._win_cycle_camera_usb_port(lk.split('#')[2] if lk.count('#')>=2 else '', allow_single_fallback=(len(links)==1)) for lk in links]; "
-            "print('USB_CYCLE:', res)"
-        )
-        ps_usb_script = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
-            f"& '{wd}\\.tools\\miniconda3\\python.exe' -c \"{py_usb}\"\n"
-        )
-        enc_usb = base64.b64encode(ps_usb_script.encode("utf-16le")).decode("ascii")
-        rc_u, out_u = _ssh(cfg["ssh_host"], f"powershell -NoProfile -EncodedCommand {enc_usb}", timeout=20)
-        _log(f"{cid}: usb port reset rc={rc_u} out={out_u[-160:]}")
-        time.sleep(2.5)
+        # 注意：普通重启录制绝不主动执行 IOCTL_USB_HUB_CYCLE_PORT！
+        # 实测在主板/延长线 FE1.1s (VID_1A40&PID_0101) Hub 下对健康相机做软端口复位，
+        # 反而会把正常相机打进 Windows 326s Kernel-PnP Driver Watchdog 枚举卡死循环。
+        if bool(data.get("usb_reset")):
+            wd = cfg["workdir"]
+            py_usb = (
+                f"import sys; sys.path.insert(0, r'{wd}'); "
+                "import imu_camera_sync_multicam as m; "
+                "links = m._enum_msmf_video_symlinks() or []; "
+                "res = [m._win_cycle_camera_usb_port(lk.split('#')[2] if lk.count('#')>=2 else '', allow_single_fallback=(len(links)==1)) for lk in links]; "
+                "print('USB_CYCLE:', res)"
+            )
+            ps_usb_script = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+                f"& '{wd}\\.tools\\miniconda3\\python.exe' -c \"{py_usb}\"\n"
+            )
+            enc_usb = base64.b64encode(ps_usb_script.encode("utf-16le")).decode("ascii")
+            rc_u, out_u = _ssh(cfg["ssh_host"], f"powershell -NoProfile -EncodedCommand {enc_usb}", timeout=20)
+            _log(f"{cid}: usb port reset rc={rc_u} out={out_u[-160:]}")
+            time.sleep(2.5)
 
         data["message"] = "正在拉起新录制进程..."
         _write_json(req_path, data)

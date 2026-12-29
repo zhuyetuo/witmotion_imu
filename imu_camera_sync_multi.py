@@ -284,7 +284,7 @@ class SharedScanner:
         # 优先使用安全版 WinRT 官方蓝牙软开关（Off -> 3s -> On）：不碰 USB 驱动、绝不导致 Code 43，6 秒唤醒 HCI 假死
         if bt_adapter_reset.soft_toggle_enabled() and bt_adapter_reset.is_windows():
             print(f'[蓝牙] 连着 {n} 次重建扫描器都零广播，执行安全 WinRT 蓝牙软开关（Off→3s→On，不硬切驱动）…')
-            self.reset_policy.on_reset(time.monotonic())
+            self.reset_policy.did_reset(time.monotonic())
             ok_st, msg_st = await asyncio.to_thread(bt_adapter_reset.soft_toggle_radio)
             print(f'[蓝牙] WinRT 软开关结果: ok={ok_st} ({msg_st})')
             if ok_st:
