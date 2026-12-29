@@ -263,7 +263,7 @@ def _ensure_wifi_guard(cid: str) -> None:
         return
     rc_chk, out_chk = _ssh(
         host,
-        'powershell -NoProfile -Command "if (Test-Path \'C:\\ProgramData\\witmotion_ssh_tunnel\\wifi_guard_v1.ok\') { \'ALREADY_OK\' } else { \'NEED_INSTALL\' }"',
+        'powershell -NoProfile -Command "if (Test-Path \'C:\\ProgramData\\witmotion_ssh_tunnel\\wifi_guard_v2.ok\') { \'ALREADY_OK\' } else { \'NEED_INSTALL\' }"',
         timeout=15,
     )
     if rc_chk != 0:

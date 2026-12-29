@@ -10,11 +10,11 @@ $bytes = [System.Convert]::FromBase64String("JEVycm9yQWN0aW9uUHJlZmVyZW5jZSA9ICJ
 $taskName = "WitMotionWifiGuard"
 try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
 
-$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"`$guardScript`""
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$guardScript`""
 $trigStartup = New-ScheduledTaskTrigger -AtStartup
 $trigRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 3) -RepetitionDuration (New-TimeSpan -Days 3650)
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($trigStartup, $trigRepeat) -Settings $settings -Principal $principal | Out-Null
-Set-Content -Path (Join-Path $guardDir "wifi_guard_v1.ok") -Value "installed $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -Encoding Ascii
+Set-Content -Path (Join-Path $guardDir "wifi_guard_v2.ok") -Value "installed $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -Encoding Ascii
 Write-Output "WIFI_GUARD_INSTALLED_OK"
