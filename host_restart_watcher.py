@@ -251,6 +251,47 @@ def _ensure_tunnel(cid: str, why: str) -> tuple[bool, str]:
     return ok, msg
 
 
+_wifi_guard_checked: set[str] = set()
+
+
+def _ensure_wifi_guard(cid: str) -> None:
+    if cid in _wifi_guard_checked:
+        return
+    host = COLLECTORS[cid]["ssh_host"]
+    guard_ps1 = Path("/home/toky/witmotion_imu/install_wifi_guard.ps1")
+    if not guard_ps1.is_file():
+        return
+    rc_chk, out_chk = _ssh(
+        host,
+        'powershell -NoProfile -Command "if (Test-Path \'C:\\ProgramData\\witmotion_ssh_tunnel\\wifi_guard_v1.ok\') { \'ALREADY_OK\' } else { \'NEED_INSTALL\' }"',
+        timeout=15,
+    )
+    if rc_chk != 0:
+        return
+    if "ALREADY_OK" in out_chk:
+        _wifi_guard_checked.add(cid)
+        return
+    dest_dir = COLLECTORS[cid]["workdir"].replace("\\", "/")
+    cp = subprocess.run(
+        ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", str(guard_ps1), f"{host}:{dest_dir}/install_wifi_guard.ps1"],
+        capture_output=True,
+        timeout=20,
+    )
+    if cp.returncode != 0:
+        return
+    win_ps1 = COLLECTORS[cid]["workdir"] + r"\install_wifi_guard.ps1"
+    rc_ins, out_ins = _ssh(
+        host,
+        f'powershell -NoProfile -ExecutionPolicy Bypass -File "{win_ps1}"',
+        timeout=25,
+    )
+    if rc_ins == 0 and "WIFI_GUARD_INSTALLED_OK" in out_ins:
+        _wifi_guard_checked.add(cid)
+        _log(f"{cid}: auto-installed WitMotionWifiGuard scheduled task")
+    else:
+        _log(f"{cid}: WitMotionWifiGuard install warning rc={rc_ins} out={out_ins[-140:]}")
+
+
 def _patrol() -> None:
     fails: dict[str, int] = {}
     while True:
@@ -264,6 +305,10 @@ def _patrol() -> None:
                 if _banner_ok(port):
                     fails[cid] = 0
                     _set_tunnel_status(cid, True, "正常")
+                    try:
+                        _ensure_wifi_guard(cid)
+                    except Exception as gexc:
+                        _log(f"wifi_guard check {cid} err: {gexc}")
                     continue
                 fails[cid] = fails.get(cid, 0) + 1
                 if not _port_listening(port):

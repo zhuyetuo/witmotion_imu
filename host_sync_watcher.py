@@ -762,7 +762,12 @@ def _run_delete_synced(cid: str, day_dir: str, job: dict) -> bool:
 
 _SITE_COPY_LOCKS: dict[str, threading.Lock] = {}
 _SITE_COPY_LOCK_GUARD = threading.Lock()
-SCP_BWLIMIT_KBIT = "48000"  # 48,000 Kbit/s (~6 MB/s) — prevents saturating WiFi+BT combo cards & shared router
+SCP_BWLIMIT_KBIT = "48000"  # 48,000 Kbit/s (~6 MB/s) for built-in Intel AX203 (yingpeng)
+SCP_BWLIMIT_KBIT_USB_WIFI = "20000"  # 20,000 Kbit/s (~2.4 MB/s) for AIC8800D80 USB WiFi+BT combo sticks (bolangwang1/2/3)
+
+
+def _bwlimit_for(cid: str) -> str:
+    return SCP_BWLIMIT_KBIT_USB_WIFI if cid.startswith("bolangwang") else SCP_BWLIMIT_KBIT
 
 
 def _site_of(cid: str) -> str:
@@ -915,7 +920,7 @@ def _run_copy_locked(cid: str, day_dir: str, job: dict) -> bool:
                 proc = subprocess.Popen(
                     [
                         "scp",
-                        "-l", SCP_BWLIMIT_KBIT,
+                        "-l", _bwlimit_for(cid),
                         "-o", "BatchMode=yes",
                         "-o", "ConnectTimeout=15",
                         "-o", "ServerAliveInterval=15",
@@ -960,6 +965,9 @@ def _run_copy_locked(cid: str, day_dir: str, job: dict) -> bool:
             done_files += 1
             done_bytes += sz
             consecutive_failures = 0
+            # Give AIC8800D80 USB WiFi+BT combo stick a 2s thermal/RF cooldown breath after each large MP4
+            if cid.startswith("bolangwang") and sz >= 10_000_000:
+                time.sleep(2.0)
         else:
             try:
                 if part.exists():
